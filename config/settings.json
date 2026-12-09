@@ -1,0 +1,246 @@
+{
+  "schema": 2,
+  "app": "n8n",
+  "title": "n8n",
+  "env_file": ".config/n8n/n8n.env",
+  "version": [
+    {"image_tag": "quadlet/n8n.container"},
+    {"git": "describe"}
+  ],
+  "docs": {
+    "guide": "README.zh-TW.md",
+    "changelog": "CHANGELOG.md",
+    "homepage": "https://github.com/WOOWTECH/Woow_podman_n8n"
+  },
+  "units": ["n8n.service", "n8n-worker.service", "n8n-webhook.service"],
+  "install": {"argv": ["scripts/install.sh"]},
+  "apply_timeout": 3600,
+  "fields": [
+    {
+      "key": "timezone",
+      "label": "時區",
+      "description": "n8n 的時區：排程觸發（Schedule）何時執行、日期與時間函式都以它為準，個別工作流程可在工作流程設定裡另外指定；容器的系統時區（TZ）也一起設定。儲存後會重新執行安裝程式並重新啟動 n8n（約一分鐘無法使用）。",
+      "type": "select",
+      "options": [
+        {"value": "Asia/Taipei", "label": "Asia/Taipei（台北）"},
+        {"value": "Asia/Tokyo", "label": "Asia/Tokyo（東京）"},
+        {"value": "Asia/Shanghai", "label": "Asia/Shanghai（上海）"},
+        {"value": "Asia/Hong_Kong", "label": "Asia/Hong_Kong（香港）"},
+        {"value": "America/New_York", "label": "America/New_York（紐約）"},
+        {"value": "America/Los_Angeles", "label": "America/Los_Angeles（洛杉磯）"},
+        {"value": "Europe/London", "label": "Europe/London（倫敦）"},
+        {"value": "UTC", "label": "UTC（世界協調時間）"}
+      ],
+      "default": "Asia/Taipei",
+      "required": true,
+      "apply": "install",
+      "env": ["GENERIC_TIMEZONE", "TZ"]
+    },
+    {
+      "key": "log_level",
+      "label": "記錄等級",
+      "description": "設定 n8n 的日誌輸出等級。可選項：error（僅錯誤）、warn（警告）、info（一般資訊）、debug（除錯模式）。儲存後會重新啟動 n8n（佇列模式的 worker 與 webhook 程序也一起）。",
+      "type": "select",
+      "options": [
+        {"value": "error", "label": "error（僅錯誤）"},
+        {"value": "warn", "label": "warn（警告）"},
+        {"value": "info", "label": "info（一般資訊）"},
+        {"value": "debug", "label": "debug（除錯模式）"}
+      ],
+      "default": "info",
+      "required": true,
+      "apply": "runtime",
+      "env": "N8N_LOG_LEVEL",
+      "restart": ["n8n.service", "n8n-worker.service", "n8n-webhook.service"]
+    },
+    {
+      "key": "smtp_host",
+      "label": "SMTP 主機",
+      "description": "寄信伺服器（選填），例如 smtp.example.com。設定後 n8n 才能寄忘記密碼、邀請成員等信件；未設定時這些信不會寄出，下面幾個 SMTP 欄位也不會生效。儲存後會重新啟動 n8n。",
+      "type": "text",
+      "maxlength": 253,
+      "pattern": "[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?",
+      "placeholder": "例如 smtp.example.com",
+      "default": "",
+      "apply": "runtime",
+      "env": "N8N_SMTP_HOST",
+      "restart": ["n8n.service"],
+      "companions": [{"env": "N8N_EMAIL_MODE", "if_set": "smtp", "if_empty": null}]
+    },
+    {
+      "key": "smtp_port",
+      "label": "SMTP 連接埠",
+      "description": "465 搭配 SSL＝開；587 請把 SSL 關閉（改用 STARTTLS）。（預設：465）",
+      "type": "number",
+      "integer": true,
+      "min": 1,
+      "max": 65535,
+      "default": 465,
+      "apply": "runtime",
+      "env": "N8N_SMTP_PORT",
+      "restart": ["n8n.service"]
+    },
+    {
+      "key": "smtp_ssl",
+      "label": "SMTP 使用 SSL",
+      "description": "開＝連線一開始就加密（通常是 465 埠）；關＝先以明文連線、再用 STARTTLS 加密（通常是 587 埠）。（預設：開）",
+      "type": "boolean",
+      "default": true,
+      "apply": "runtime",
+      "env": "N8N_SMTP_SSL",
+      "restart": ["n8n.service"]
+    },
+    {
+      "key": "smtp_user",
+      "label": "SMTP 帳號",
+      "description": "登入寄信伺服器的帳號（選填；伺服器不需登入就留空）。",
+      "type": "text",
+      "maxlength": 254,
+      "default": "",
+      "apply": "runtime",
+      "env": "N8N_SMTP_USER",
+      "restart": ["n8n.service"]
+    },
+    {
+      "key": "smtp_password",
+      "label": "SMTP 密碼",
+      "description": "登入寄信伺服器的密碼（選填）。存成 podman secret（n8n-smtp-password），n8n 以檔案讀取，工作流程的 $env 讀不到；不會顯示，留空表示不變更。建議用寄信專用的帳號或應用程式密碼。儲存後會重新啟動 n8n。",
+      "type": "password",
+      "maxlength": 1024,
+      "clearable": true,
+      "storage": {"kind": "podman_secret", "name": "n8n-smtp-password"},
+      "apply": "runtime",
+      "restart": ["n8n.service"]
+    },
+    {
+      "key": "smtp_sender",
+      "label": "寄件者",
+      "description": "寄件者（可含名稱），例如 n8n <you@example.com>（選填；有些寄信伺服器要求與帳號相同）。",
+      "type": "text",
+      "maxlength": 320,
+      "allow_chars": " ",
+      "placeholder": "例如 n8n <you@example.com>",
+      "default": "",
+      "apply": "runtime",
+      "env": "N8N_SMTP_SENDER",
+      "restart": ["n8n.service"]
+    },
+    {
+      "key": "n8n_host",
+      "label": "主機位址",
+      "description": "n8n 實例的主機名稱或 IP 位址。若使用 Cloudflare Tunnel，請設定為您的 Tunnel 網域名稱。（預設：localhost）儲存後會重新啟動 n8n。",
+      "type": "text",
+      "group": "advanced",
+      "maxlength": 253,
+      "pattern": "[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?",
+      "default": "localhost",
+      "required": true,
+      "apply": "runtime",
+      "env": "N8N_HOST",
+      "restart": ["n8n.service", "n8n-worker.service", "n8n-webhook.service"]
+    },
+    {
+      "key": "n8n_editor_base_url",
+      "label": "編輯器公開網址",
+      "description": "透過 Cloudflare Tunnel 等反向代理開啟 n8n 編輯器時使用的完整 HTTPS 網址，例如 https://n8n.example.com/。留空則用主機位址與本機連接埠。儲存後會重新啟動 n8n。",
+      "type": "url",
+      "group": "advanced",
+      "placeholder": "例如 https://n8n.example.com/",
+      "default": "",
+      "apply": "runtime",
+      "env": "N8N_EDITOR_BASE_URL",
+      "restart": ["n8n.service", "n8n-worker.service", "n8n-webhook.service"]
+    },
+    {
+      "key": "n8n_webhook_url",
+      "label": "Webhook 公開網址",
+      "description": "對外公告的 production 與 test webhook 完整 HTTPS 網址，通常與編輯器公開網址相同。n8n 2.35 之後優先使用此設定。儲存後會重新啟動 n8n。",
+      "type": "url",
+      "group": "advanced",
+      "placeholder": "例如 https://n8n.example.com/",
+      "default": "",
+      "apply": "runtime",
+      "env": "N8N_WEBHOOK_URL",
+      "restart": ["n8n.service", "n8n-worker.service", "n8n-webhook.service"]
+    },
+    {
+      "key": "n8n_proxy_hops",
+      "label": "反向代理層數",
+      "description": "n8n 前方可信任的反向代理層數。經 Cloudflare Tunnel 或 Nginx Proxy Manager 開啟時請設為 1；直接連到本機連接埠時為 0。儲存後會重新啟動 n8n。",
+      "type": "number",
+      "group": "advanced",
+      "integer": true,
+      "min": 0,
+      "max": 10,
+      "default": 0,
+      "apply": "runtime",
+      "env": "N8N_PROXY_HOPS",
+      "restart": ["n8n.service", "n8n-worker.service", "n8n-webhook.service"]
+    },
+    {
+      "key": "executions_mode",
+      "label": "執行模式",
+      "description": "regular：由 n8n 主程序執行工作流程。queue（佇列模式）：另外安裝有密碼保護的 Valkey、一個 worker 與它的 task runner，主程序只負責排入佇列。佇列模式需要外部 task runner（預設）。儲存後會重新執行安裝程式；切換前安裝程式會先停止 n8n 做一次冷備份（~/backups/n8n/），期間 n8n 無法使用。",
+      "type": "select",
+      "group": "advanced",
+      "options": [
+        {"value": "regular", "label": "regular（單一程序）"},
+        {"value": "queue", "label": "queue（佇列模式）"}
+      ],
+      "default": "regular",
+      "required": true,
+      "confirm_change": "切換執行模式時，安裝程式會先停止 n8n 並做一次冷備份，再安裝或移除 Valkey 與 worker，期間 n8n 無法使用（視資料量約數分鐘）。確定要切換嗎？",
+      "apply": "install",
+      "env": "EXECUTIONS_MODE"
+    },
+    {
+      "key": "worker_concurrency",
+      "label": "Worker 同時執行數",
+      "description": "佇列模式下 worker 同時執行的工作數（1–100，預設 5）。只在佇列模式生效；儲存後會重新執行安裝程式並重新啟動 worker。",
+      "type": "number",
+      "group": "advanced",
+      "integer": true,
+      "min": 1,
+      "max": 100,
+      "default": 5,
+      "required": true,
+      "apply": "install",
+      "env": "WORKER_CONCURRENCY"
+    },
+    {
+      "key": "env_vars",
+      "label": "自訂環境變數",
+      "description": "進階用途：每一筆會成為 n8n 的一個環境變數（KEY=VALUE）。能編輯工作流程的人讀得到這些值（$env），請勿放密碼或金鑰（請改用 n8n 的「憑證」）。連接埠、資料庫、佇列、時區、SMTP、公開網址等由套件或上方項目管理的變數不能在這裡設定。儲存後會重新啟動 n8n。",
+      "type": "env_list",
+      "group": "advanced",
+      "max_items": 64,
+      "allow_chars": " \"'\\$`%",
+      "deny": [
+        "HOST_*", "WEBHOOK_PORT", "WORKER_CONCURRENCY", "EXECUTIONS_MODE", "N8N_RUNNERS_*", "N8N_QUEUE_*",
+        "N8N_PORT", "N8N_PROTOCOL", "N8N_ENCRYPTION_KEY", "N8N_DISABLE_PRODUCTION_MAIN_PROCESS",
+        "N8N_NATIVE_PYTHON_RUNNER", "N8N_MIGRATE_FS_STORAGE_PATH", "N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS",
+        "N8N_DEFAULT_BINARY_DATA_MODE", "N8N_EVENTBUS_*", "N8N_SMTP_*", "N8N_EMAIL_MODE", "DB_*", "QUEUE_*",
+        "POSTGRES_*", "NODE_ENV", "GENERIC_TIMEZONE", "TZ", "WEBHOOK_URL"
+      ],
+      "apply": "runtime",
+      "restart": ["n8n.service", "n8n-worker.service", "n8n-webhook.service"]
+    }
+  ],
+  "actions": [
+    {
+      "id": "clear-redis",
+      "label": "清除 Redis 快取",
+      "description": "清空佇列模式使用的 Valkey（Redis）資料，再重新啟動正在執行的 n8n 主程序、worker 與 webhook 程序。僅在遇到需要清除 Redis 的問題時使用。",
+      "confirm": "會清空 Valkey（Redis）中所有尚未執行的佇列工作，並重新啟動 n8n 的佇列服務，期間工作流程暫停執行。確定要繼續嗎？",
+      "argv": ["scripts/clear-redis.sh"],
+      "restart": ["n8n.service", "n8n-worker.service", "n8n-webhook.service"],
+      "timeout": 300,
+      "available_when": {
+        "env": "EXECUTIONS_MODE",
+        "in": ["queue"],
+        "default": "regular",
+        "note": "只在佇列模式（執行模式＝queue）提供。"
+      }
+    }
+  ]
+}

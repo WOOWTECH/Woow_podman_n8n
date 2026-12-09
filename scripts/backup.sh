@@ -7,7 +7,7 @@
 #                 n8n-pg.dump        pg_dump -Fc of the n8n database
 #                 roles.sql          the Postgres roles with their password hashes
 #                 n8n_n8n_data-*.tar podman volume export (encryption key, custom nodes)
-#                 secrets/           database, runner and optional Valkey secrets (0600)
+#                 secrets/           database, runner, optional Valkey and SMTP secrets (0600)
 #                 n8n.env, units/, images.txt, SHA256SUMS
 #   --cold      stop n8n processes before the database dump; stop PostgreSQL before
 #               exporting n8n_postgres_data, and queue-mode n8n_valkey_data; restart
@@ -63,8 +63,9 @@ fi
 app_dump_db "$dest/n8n-pg.dump"
 app_dump_roles "$dest/roles.sql"
 mkdir -p "$dest/secrets"
-for s in "$SECRET_DB" "$SECRET_RUNNERS" "$SECRET_VALKEY"; do
-  if podman secret exists "$s"; then app_save_secret "$s" "$dest/secrets/$s"; fi
+for s in "$SECRET_DB" "$SECRET_RUNNERS" "$SECRET_VALKEY" "$SECRET_SMTP"; do
+  # A placeholder (an SMTP password nobody set) is not worth restoring: install.sh makes a new one.
+  if podman secret exists "$s" && ! app_secret_is_placeholder "$s"; then app_save_secret "$s" "$dest/secrets/$s"; fi
 done
 [[ ! -f $ENV_FILE ]] || cp -p -- "$ENV_FILE" "$dest/"
 if app_is_installed; then app_snapshot_units "$dest/units"; fi

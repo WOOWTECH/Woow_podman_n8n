@@ -11,3 +11,6 @@
 # OS
 .DS_Store
 Thumbs.db
+
+# Python bytecode (tests import the vendored settings engine)
+__pycache__/
