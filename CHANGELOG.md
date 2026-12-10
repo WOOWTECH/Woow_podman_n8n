@@ -5,6 +5,8 @@
 
 ## 未發布
 
+- Settings engine 2.0.3 candidate (Woow_cockpit commit `07c1731e0087e78274d846d540e377fc8159e379`): bound replay checks the observed run ID under the settings lock; new run IDs include random entropy. Legacy unbound replay remains available to old clients.
+
 ### Cockpit 設定頁（三平台設定對齊）
 
 - 新增設定清單 `config/settings.json` 與共用設定引擎：`scripts/lib/woow_app_settings.py`（2.0.1，與
