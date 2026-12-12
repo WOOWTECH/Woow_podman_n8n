@@ -25,8 +25,8 @@ import unittest
 REPO = Path(__file__).resolve().parents[1]
 # The engine release this package vendors: Woow_cockpit app-settings/VERSIONS. Upgrading the engine = copy
 # woow_app_settings.py and settings-stub.py again and change these lines together.
-ENGINE_VERSION = '2.0.4'
-ENGINE_SHA256 = '496c0dfbe182d2e13b663d3f78d11ef37b161eb131ac05338e9551f75a1d16b5'
+ENGINE_VERSION = '2.0.5'
+ENGINE_SHA256 = 'ee7946dc840730c6807f2173b640c0084dd43b2e8fa00deec69771d0e6ef33d2'
 STUB_SHA256 = '5c7bd0a37490c10aa7caccb4b031130f44470ad69c2fc964aa977aef7e020ee7'
 
 MANIFEST = json.loads((REPO / 'config/settings.json').read_text(encoding='utf-8'))
@@ -398,6 +398,17 @@ class N8n(PackageCase):
                 data = self.p.apply({'set': {'env_vars': [{'name': key, 'value': 'x'}]}})
                 self.assertEqual((data['ok'], data['code']), (False, 'env-reserved'), data)
         self.assertEqual(self.p.calls('systemd-run'), [])
+        # Engine 2.0.5: another spelling of such a name (other case, extra "__" around it) is refused as the same
+        # setting. Checked in this process against the manifest alone (no env file): apply refuses at least as much.
+        manifest = validated()
+        field = next(f for f in manifest['fields'] if f['key'] == 'env_vars')
+        others = sorted({spelling for key in owned for spelling in (key.lower(), f'__{key}__')} - owned)
+        for name in others:
+            with self.subTest(name):
+                with self.assertRaises(engine.Refusal) as refused:
+                    engine.normalize_env_list(field, [{'name': name, 'value': 'x'}], manifest['reserved'],
+                                              frozenset())
+                self.assertEqual(refused.exception.code, 'env-reserved', name)
 
     def test_smtp_host_switches_n8n_mail_on_and_off(self):
         self.p.apply({'set': {'smtp_host': 'smtp.example.com', 'smtp_user': 'mailer'}})
