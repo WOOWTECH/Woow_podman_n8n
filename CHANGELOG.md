@@ -5,6 +5,8 @@
 
 ## 未發布
 
+- Custom environment variables also refuse `<NAME>_FILE` for the protected names that n8n reads through `@n8n/config` (n8n 2.43.6 reads the value of `<NAME>` from the file that `<NAME>_FILE` names when `<NAME>` is not set): `EXECUTIONS_MODE_FILE`, `GENERIC_TIMEZONE_FILE`, `N8N_PORT_FILE`, `N8N_ENCRYPTION_KEY_FILE` and ten more in `config/settings.json`, also in the other spellings engine 2.0.5 treats as the same name. Wildcard entries such as `DB_*` already covered the `_FILE` names they match; other `_FILE` names, such as `CREDENTIALS_OVERWRITE_DATA_FILE`, are still accepted.
+
 - Settings engine 2.0.5 (Woow_cockpit release 2026.12.12.2, commit `6cb2ca08b58e2d4d27f44c7518c0da51796421b4`; byte-identical, pinned by SHA-256): custom environment variables also refuse other spellings of a protected name, i.e. another case or extra `__` around it (`generic_timezone`, `__N8N_ENCRYPTION_KEY__`, `db_postgresdb_password`); names refused before keep the same error, and `config/settings.json` is unchanged. Requires Cockpit 2026.12.12.2 or later for bound replay: older Cockpit binds replays only for engines 2.0.3 and 2.0.4.
 
 - Settings engine 2.0.4 candidate: refuse settings, actions and retries when systemd state cannot be confirmed, before writing settings or starting a job; pinned by SHA-256.
