@@ -108,6 +108,7 @@ units own them. `install.sh` warns about keys it ignores.
 | `n8n-db-password` | `POSTGRES_PASSWORD` for PostgreSQL; mounted as a file for n8n |
 | `n8n-runners-auth-token` | mounted as a file for n8n; passed to the separate runner launcher; required even in internal mode |
 | `n8n-valkey-password` | mounted as a file in n8n and Valkey; created when queue mode is selected |
+| `n8n-smtp-password` | optional SMTP login password, mounted as a file for n8n (`N8N_SMTP_PASS_FILE`); a random placeholder labelled `io.woowtech.placeholder=true` until it is set on the settings page |
 
 **Task runners.** External runners run Code-node JavaScript and Python in their own container,
 which is upstream's recommendation: in internal mode a workflow author can read the encryption
@@ -121,6 +122,27 @@ through their environment.
 `N8N_BLOCK_ENV_ACCESS_IN_NODE=false` matches the HA add-on so existing workflow expressions
 can read non-secret settings. A workflow editor can read any additional environment variables
 placed in `n8n.env`; store provider credentials in n8n Credentials instead.
+
+### Settings page (Cockpit)
+
+The Cockpit page *Tools → Applications → n8n → Settings* edits the settings that HA add-on and
+PaaS users also have, with the same names: time zone, log level, outgoing mail (SMTP host, port,
+SSL, user, password, sender) and, under Advanced, the public URL keys, the execution mode with
+the worker concurrency, and custom environment variables. Its maintenance action "清除 Redis
+快取" (clear Redis) empties the queue-mode Valkey (`scripts/clear-redis.sh`).
+
+- `config/settings.json` lists the fields: which `n8n.env` key each one writes and how it takes
+  effect. A runtime field rewrites `n8n.env` and restarts the n8n processes that are running
+  (`systemctl --user try-restart`; a stopped n8n stays stopped and reads the value when it starts).
+  The time zone and the queue fields re-run `scripts/install.sh`; switching the execution mode asks
+  for a confirmation because the installer takes a cold backup first.
+- `scripts/settings.py` runs the shared engine `scripts/lib/woow_app_settings.py` (a byte-identical
+  copy of WOOWTECH/Woow_cockpit `app-settings/`, pinned by `tests/test_app_settings.py`). The page
+  finds this checkout through `~/.config/n8n/package-dir`, which every `install.sh` run rewrites.
+- The SMTP password is the podman secret `n8n-smtp-password`; the page never shows it and n8n reads
+  it from a file, so workflow `$env` expressions cannot. Custom environment variables are visible to
+  workflow authors: keep credentials in n8n Credentials.
+- Editing `n8n.env` by hand keeps working; the page reads the same file.
 
 ## Optional queue mode
 

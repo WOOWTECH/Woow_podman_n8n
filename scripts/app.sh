@@ -25,6 +25,9 @@ VALKEY_VOLUME=n8n_valkey_data
 SECRET_DB=n8n-db-password
 SECRET_RUNNERS=n8n-runners-auth-token
 SECRET_VALKEY=n8n-valkey-password
+# Optional: the SMTP login password, set on the settings page (scripts/settings.py) and mounted
+# into n8n.container for N8N_SMTP_PASS_FILE. A placeholder stands in until a value is set.
+SECRET_SMTP=n8n-smtp-password
 # Units whose container reads ~/.config/n8n/n8n.env (restarted when the file changes).
 ENV_READERS=(n8n.service)
 
@@ -149,7 +152,48 @@ app_validate_env() {
   [[ -z ${QL_ENV[N8N_DISABLE_PRODUCTION_MAIN_PROCESS]+x} ]] \
     || ql_die 'use N8N_QUEUE_DISABLE_MAIN_WEBHOOKS so only the main process receives N8N_DISABLE_PRODUCTION_MAIN_PROCESS'
   [[ -z ${QL_ENV[WEBHOOK_URL]+x} ]] || ql_warn "WEBHOOK_URL is deprecated since n8n 2.35; use N8N_WEBHOOK_URL (install.sh --public-url sets it)"
+  [[ -z ${QL_ENV[N8N_SMTP_PASS]+x} ]] \
+    || ql_warn "N8N_SMTP_PASS in $ENV_FILE overrides the $SECRET_SMTP secret; set the SMTP password on the settings page (or the secret) and remove the line"
   return 0
+}
+
+# ---- the settings page (config/settings.json, scripts/settings.py) ------------------------
+# app_record_package_dir: ~/.config/n8n/package-dir holds the path of this checkout (one line,
+# mode 0600). The Cockpit settings page runs <that path>/scripts/settings.py as the owner, so
+# every install run rewrites it.
+app_record_package_dir() {
+  [[ ${QL_DRY_RUN:-0} == 1 ]] && return 0
+  local dir
+  dir=$(_ql_config_root)/$APP
+  [[ -d $dir ]] || ql_die "$dir is missing"
+  (umask 077 && printf '%s\n' "$REPO" >"$dir/package-dir.tmp" && mv -f -- "$dir/package-dir.tmp" "$dir/package-dir") \
+    || ql_die "cannot write $dir/package-dir"
+}
+
+# app_secret_placeholder <name>: an optional secret the settings page sets (the SMTP password).
+# Its Secret= line must always resolve and a podman secret cannot be empty, so until somebody
+# sets a value a random placeholder labelled io.woowtech.placeholder=true stands in. The
+# settings page reports a placeholder as "not set" and never reads it; clearing the value on
+# the page puts a new placeholder back. An existing secret is never touched.
+app_secret_placeholder() {
+  local name=${1:?usage: app_secret_placeholder <secret>}
+  if ! podman secret exists "$name" >/dev/null 2>&1; then
+    if [[ ${QL_DRY_RUN:-0} == 1 ]]; then
+      ql_info "[dry-run] would create the placeholder secret $name"
+      return 0
+    fi
+    # No trailing newline: n8n warns about whitespace around a *_FILE value.
+    head -c 32 /dev/urandom | base64 -w0 \
+      | podman secret create --label "io.woowtech.app=$APP" --label io.woowtech.placeholder=true "$name" - >/dev/null \
+      || ql_die "cannot create the placeholder secret $name"
+    ql_info "created the placeholder secret $name (set the value on the settings page)"
+  fi
+  ql_secret_ensure "$name" random:32 # recorded for uninstall --purge; an existing secret is kept
+}
+
+# app_secret_is_placeholder <name>: the secret only stands in for a value nobody set yet
+app_secret_is_placeholder() {
+  [[ $(podman secret inspect --format '{{index .Spec.Labels "io.woowtech.placeholder"}}' "$1" 2>/dev/null) == true ]]
 }
 
 # app_set_public_url <url> [envfile]: the five public-URL keys, for a tunnel or NPM in front

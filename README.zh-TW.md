@@ -107,6 +107,7 @@ scripts/install.sh --public-url https://n8n.example.com/
 | `n8n-db-password` | PostgreSQL 使用 `POSTGRES_PASSWORD`；n8n 透過檔案掛載讀取 |
 | `n8n-runners-auth-token` | n8n 透過檔案讀取，runner launcher 透過 secret 環境變數讀取；internal 模式仍需建立 |
 | `n8n-valkey-password` | 選用 queue 模式時建立，由 n8n 與 Valkey 以掛載檔案讀取 |
+| `n8n-smtp-password` | 選用的 SMTP 登入密碼，以掛載檔案給 n8n（`N8N_SMTP_PASS_FILE`）；在設定頁設定之前是標籤 `io.woowtech.placeholder=true` 的隨機佔位值 |
 
 **Task runner**：外部 runner 會把 Code 節點的 JavaScript 與 Python 放到獨立容器執行，這也是
 上游的建議做法；internal 模式下，能編輯工作流程的人就能讀到加密金鑰與所有憑證。
@@ -118,6 +119,24 @@ runner 會先啟動、後停止，讓 n8n 關閉前完成執行中的流程。ru
 範例設定的 `N8N_BLOCK_ENV_ACCESS_IN_NODE=false` 與 HA add-on 一致，讓既有流程的 `$env`
 運算式繼續讀取非機密設定。工作流程編輯者也能讀到你另外放入 `n8n.env` 的環境變數；
 供應商憑證應放在 n8n Credentials。
+
+### 設定頁（Cockpit）
+
+Cockpit「工具 → 應用軟體 → n8n → 設定」可以修改 Home Assistant 外掛與 PaaS 也有的設定，名稱與說明相同：
+時區、記錄等級、寄信 SMTP（主機、連接埠、SSL、帳號、密碼、寄件者），以及「進階」裡的公開網址相關設定、
+執行模式與 worker 同時執行數、自訂環境變數。維護動作「清除 Redis 快取」會清空佇列模式的 Valkey
+（`scripts/clear-redis.sh`）。
+
+- `config/settings.json` 列出每個設定寫入 `n8n.env` 的哪個鍵、怎麼生效。即時生效的設定會改寫
+  `n8n.env`，再重新啟動「正在執行」的 n8n 程序（`systemctl --user try-restart`）；已停止的 n8n 不會被啟動，
+  下次啟動時才讀到新值。時區與佇列相關設定會重新執行 `scripts/install.sh`；切換執行模式前安裝程式會先做
+  冷備份，所以頁面會先要求確認。
+- `scripts/settings.py` 執行共用引擎 `scripts/lib/woow_app_settings.py`（與 WOOWTECH/Woow_cockpit
+  `app-settings/` 逐位元相同，`tests/test_app_settings.py` 釘住版本）。頁面透過 `~/.config/n8n/package-dir`
+  找到這個 checkout，每次執行 `install.sh` 都會更新它。
+- SMTP 密碼存在 podman secret `n8n-smtp-password`，頁面不會顯示；n8n 以檔案讀取，工作流程的 `$env` 讀不到。
+  自訂環境變數工作流程讀得到，憑證請放 n8n 的「憑證」。
+- 仍然可以直接編輯 `n8n.env`，頁面讀的是同一個檔案。
 
 ## 選用 queue 模式
 

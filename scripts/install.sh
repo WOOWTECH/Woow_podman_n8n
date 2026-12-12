@@ -54,6 +54,7 @@ render_env=$ENV_FILE
 if [[ ! -f $ENV_FILE ]]; then
   render_env=$ENV_EXAMPLE # --dry-run on a fresh host: render the defaults
 else
+  app_record_package_dir # where the Cockpit settings page finds scripts/settings.py
   [[ -z $public_url ]] || app_set_public_url "$public_url"
   ((!no_runners)) || ql_env_set "$ENV_FILE" N8N_RUNNERS_MODE internal
   if [[ $QL_ENV_CREATED == 1 ]]; then
@@ -95,6 +96,7 @@ else
 fi
 ql_secret_ensure "$SECRET_RUNNERS" random:64
 if app_queue_enabled; then ql_secret_ensure "$SECRET_VALKEY" random:48; fi
+app_secret_placeholder "$SECRET_SMTP" # n8n.container mounts it; the settings page sets the value
 
 # ---- 6. install changed files, then start / restart only what changed ---------------------
 topology_changed=0

@@ -50,8 +50,10 @@ if [[ ${QL_DRY_RUN:-0} != 1 ]]; then
   for v in "$DATA_VOLUME" "$DB_VOLUME" "$VALKEY_VOLUME"; do
     if podman volume exists "$v"; then ql_backup_volume "$v" "$dest" >/dev/null; fi
   done
-  for s in "$SECRET_DB" "$SECRET_RUNNERS" "$SECRET_VALKEY"; do
-    if podman secret exists "$s"; then mkdir -p "$dest/secrets" && app_save_secret "$s" "$dest/secrets/$s"; fi
+  for s in "$SECRET_DB" "$SECRET_RUNNERS" "$SECRET_VALKEY" "$SECRET_SMTP"; do
+    if podman secret exists "$s" && ! app_secret_is_placeholder "$s"; then
+      mkdir -p "$dest/secrets" && app_save_secret "$s" "$dest/secrets/$s"
+    fi
   done
   [[ ! -f $ENV_FILE ]] || cp -p -- "$ENV_FILE" "$dest/"
   app_write_checksums "$dest"

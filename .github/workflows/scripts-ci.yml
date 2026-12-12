@@ -5,6 +5,10 @@
 # tests/rollback-model.sh drives the legacy rollback helpers of scripts/migrate-legacy.sh
 # against the doubles in tests/shims (podman, systemctl): no container is created and the
 # runner's user manager is never touched.
+#
+# tests/test_app_settings.py checks the settings page contract (scripts/settings.py, the vendored
+# engine scripts/lib/woow_app_settings.py pinned by its SHA-256, config/settings.json) with PATH
+# doubles for systemctl, systemd-run and podman, and fake package scripts.
 name: scripts-ci
 
 on:
@@ -32,3 +36,6 @@ jobs:
 
       - name: Legacy rollback model (rename vs capture)
         run: tests/rollback-model.sh
+
+      - name: Settings page contract (engine pin, config/settings.json, get/apply/action)
+        run: python3 -m unittest discover -s tests -p 'test_app_settings.py' -v
