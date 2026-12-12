@@ -9,6 +9,7 @@ touches the real systemd or Podman, and no container is created.
 
     python3 -m unittest discover -s tests -p 'test_app_settings.py' -v
 """
+import fnmatch
 import hashlib
 import importlib.util
 import json
@@ -367,6 +368,36 @@ def unit_environment_keys():
     return keys
 
 
+# Names install.sh or the engine own, besides the Environment= keys of the units.
+OWNED_OUTSIDE_UNITS = {'N8N_PORT', 'N8N_PROTOCOL', 'N8N_RUNNERS_MODE', 'N8N_SMTP_PASS', 'N8N_ENCRYPTION_KEY',
+                       'N8N_DISABLE_PRODUCTION_MAIN_PROCESS', 'DB_POSTGRESDB_PASSWORD', 'QUEUE_BULL_REDIS_PASSWORD',
+                       'HOST_BIND', 'WEBHOOK_PORT', 'N8N_QUEUE_WEBHOOK_PROCESSOR', 'PATH', 'LD_PRELOAD'}
+
+# n8n reads a setting declared with @Env(NAME) in @n8n/config from NAME or, when NAME is not in its environment at all,
+# from the file whose path NAME_FILE holds: readEnv() in packages/@n8n/config/src/decorators.ts of n8n 2.43.6 (the
+# image of quadlet/n8n.container) reads process.env[`${envName}_FILE`], the declared name with "_FILE" appended. So
+# NAME_FILE sets what NAME sets. Of the protected names that no wildcard deny pattern matches with "_FILE" appended,
+# these are such settings (env_vars.deny lists their NAME_FILE)...
+N8N_FILE_SETTINGS = {'EXECUTIONS_MODE', 'GENERIC_TIMEZONE', 'N8N_DEFAULT_BINARY_DATA_MODE',
+                     'N8N_DISABLE_PRODUCTION_MAIN_PROCESS', 'N8N_EDITOR_BASE_URL', 'N8N_EMAIL_MODE',
+                     'N8N_ENCRYPTION_KEY', 'N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS', 'N8N_HOST', 'N8N_LOG_LEVEL',
+                     'N8N_PORT', 'N8N_PROTOCOL', 'N8N_PROXY_HOPS', 'N8N_WEBHOOK_URL'}
+# ... and these are not, so n8n reads no NAME_FILE for them: TZ (the C library and Node.js), NODE_ENV, WEBHOOK_URL and
+# N8N_MIGRATE_FS_STORAGE_PATH (read from process.env directly), N8N_NATIVE_PYTHON_RUNNER (not read by 2.43.6),
+# WEBHOOK_PORT and WORKER_CONCURRENCY (install.sh's), PATH and HOME (the engine's).
+NO_FILE_VARIANT = {'TZ', 'NODE_ENV', 'WEBHOOK_URL', 'N8N_MIGRATE_FS_STORAGE_PATH', 'N8N_NATIVE_PYTHON_RUNNER',
+                   'WEBHOOK_PORT', 'WORKER_CONCURRENCY', 'PATH', 'HOME'}
+
+
+def protected_names():
+    """The names custom variables may not set on any host, as typed: the exact entries of env_vars.deny (the NAME_FILE
+    entries of N8N_FILE_SETTINGS aside) and of the engine's own list, the env keys of the fields, the Environment= keys
+    of the units and OWNED_OUTSIDE_UNITS."""
+    exact = [name for name in fields()['env_vars']['deny'] + list(engine.ENGINE_DENY) if not set(name) & set('*?')]
+    return (set(exact) - {f'{name}_FILE' for name in N8N_FILE_SETTINGS}) | validated()['reserved'] | \
+        unit_environment_keys() | OWNED_OUTSIDE_UNITS
+
+
 class N8n(PackageCase):
     def test_units_are_the_n8n_processes_that_read_the_env_file(self):
         self.assertEqual(MANIFEST['units'], UNITS)
@@ -389,10 +420,7 @@ class N8n(PackageCase):
                                          rf'ql_env_get {env}\b')
 
     def test_custom_variables_refuse_what_the_units_and_the_installer_own(self):
-        owned = unit_environment_keys() | {'N8N_PORT', 'N8N_PROTOCOL', 'N8N_RUNNERS_MODE', 'N8N_SMTP_PASS',
-                                           'N8N_ENCRYPTION_KEY', 'N8N_DISABLE_PRODUCTION_MAIN_PROCESS',
-                                           'DB_POSTGRESDB_PASSWORD', 'QUEUE_BULL_REDIS_PASSWORD', 'HOST_BIND',
-                                           'WEBHOOK_PORT', 'N8N_QUEUE_WEBHOOK_PROCESSOR', 'PATH', 'LD_PRELOAD'}
+        owned = unit_environment_keys() | OWNED_OUTSIDE_UNITS
         for key in sorted(owned):
             with self.subTest(key):
                 data = self.p.apply({'set': {'env_vars': [{'name': key, 'value': 'x'}]}})
@@ -409,6 +437,40 @@ class N8n(PackageCase):
                     engine.normalize_env_list(field, [{'name': name, 'value': 'x'}], manifest['reserved'],
                                               frozenset())
                 self.assertEqual(refused.exception.code, 'env-reserved', name)
+
+    def test_every_protected_name_has_its_file_variant_decided(self):
+        """A protected name is either an n8n setting whose NAME_FILE must be refused too, or not; a wildcard deny
+        pattern that matches NAME_FILE already decides it. A new protected name must be put in one of the two sets."""
+        patterns = [p for p in fields()['env_vars']['deny'] + list(engine.ENGINE_DENY) if set(p) & set('*?')]
+        undecided = {name for name in protected_names()
+                     if not any(fnmatch.fnmatchcase(f'{name}_FILE', pattern) for pattern in patterns)}
+        self.assertEqual(N8N_FILE_SETTINGS & NO_FILE_VARIANT, set())
+        self.assertEqual(sorted(undecided), sorted(N8N_FILE_SETTINGS | NO_FILE_VARIANT))
+
+    def test_custom_variables_refuse_the_file_variant_of_protected_n8n_settings(self):
+        env_before = (self.p.env_file.read_bytes(), self.p.env_file.stat().st_mtime_ns)
+        for name in sorted(N8N_FILE_SETTINGS):
+            # As n8n reads it, and two other spellings engine 2.0.5 takes for the same setting.
+            for spelling in (f'{name}_FILE', f'{name}_FILE'.lower(), f'__{name}_FILE__'):
+                with self.subTest(spelling):
+                    data = self.p.apply({'set': {'env_vars': [{'name': spelling, 'value': '/home/node/.n8n/x'}]}})
+                    self.assertEqual((data['ok'], data.get('code'), data.get('field')),
+                                     (False, 'env-reserved', 'env_vars'), data)
+        self.assertEqual((self.p.env_file.read_bytes(), self.p.env_file.stat().st_mtime_ns), env_before)
+        self.assertEqual(self.p.calls('systemd-run'), [])
+        self.assertFalse((self.p.state / 'settings-apply.json').exists())
+
+    def test_custom_variables_keep_file_settings_the_package_does_not_manage(self):
+        # NAME_FILE of an n8n setting the package leaves to the user, and n8n settings whose names contain FILE.
+        entries = [{'name': 'CREDENTIALS_OVERWRITE_DATA_FILE', 'value': '/home/node/.n8n/credentials-overwrite.json'},
+                   {'name': 'N8N_LOG_FILE_LOCATION', 'value': '/home/node/.n8n/logs/n8n.log'},
+                   {'name': 'N8N_LOG_FILE_COUNT_MAX', 'value': '7'}]
+        data = self.p.apply({'set': {'env_vars': entries}})
+        self.assertTrue(data['ok'], data)
+        self.assertEqual(data['changes'], ['env_vars'])
+        for entry in entries:
+            self.assertEqual(self.p.env_value(entry['name']), entry['value'], entry['name'])
+        self.assertEqual(self.p.run('get')['values']['env_vars'], entries)
 
     def test_smtp_host_switches_n8n_mail_on_and_off(self):
         self.p.apply({'set': {'smtp_host': 'smtp.example.com', 'smtp_user': 'mailer'}})
