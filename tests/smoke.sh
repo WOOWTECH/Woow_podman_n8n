@@ -3,8 +3,8 @@
 #
 #   tests/smoke.sh [--timeout S] [--public-url URL]
 #
-#   --timeout S       seconds to wait for the healthchecks and HTTP (default 300; upgrades
-#                     run DB migrations on the first start, so upgrade.sh passes 900)
+#   --timeout S       seconds to wait for units (at most 180), healthchecks and HTTP (default
+#                     300; upgrades run DB migrations on the first start: upgrade.sh passes 900)
 #   --public-url URL  also GET <URL>/healthz through the tunnel / proxy
 #
 # Checks: units active; podman healthchecks; /healthz and /healthz/readiness; the running
@@ -40,9 +40,30 @@ check() {
   if "$@"; then ok "$desc"; else bad "$desc"; fi
 }
 
-# 1. units
+# 1. units. Restarting n8n.service also restarts the units that Require= it (worker, webhook), and
+# those can still be starting when the restart returns: wait for a unit that is not active yet. All
+# units share one deadline, --timeout capped at 180 s. A failed unit will not come up: no waiting.
+unit_wait=$timeout
+((unit_wait > 180)) && unit_wait=180
+unit_deadline=$((SECONDS + unit_wait))
+unit_active() {
+  local state
+  while :; do
+    # status 0 = active; otherwise is-active prints the state
+    state=$(systemctl --user is-active "$1" 2>/dev/null) && return 0
+    if [[ $state == failed ]]; then
+      ql_warn "$1 is in the failed state. See: journalctl --user -u $1 -n 50"
+      return 1
+    fi
+    if ((SECONDS >= unit_deadline)); then
+      ql_warn "$1 not active after ${unit_wait}s (${state:-unknown}). See: journalctl --user -u $1 -n 50"
+      return 1
+    fi
+    sleep "${QL_POLL_INTERVAL:-2}"
+  done
+}
 mapfile -t units < <(app_units)
-for u in "${units[@]}"; do check "$u is active" systemctl --user is-active --quiet "$u"; done
+for u in "${units[@]}"; do check "$u is active" unit_active "$u"; done
 
 # 2. podman healthchecks
 mapfile -t containers < <(app_containers)
