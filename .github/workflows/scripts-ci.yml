@@ -6,6 +6,10 @@
 # against the doubles in tests/shims (podman, systemctl): no container is created and the
 # runner's user manager is never touched.
 #
+# tests/upgrade-model.sh runs scripts/upgrade.sh and tests/smoke.sh against the same doubles and a
+# few of its own: units that start late, fail or never start, and ~/.config/n8n/package-dir after an
+# aborted or rolled-back upgrade.
+#
 # tests/test_app_settings.py checks the settings page contract (scripts/settings.py, the vendored
 # engine scripts/lib/woow_app_settings.py pinned by its SHA-256, config/settings.json) with PATH
 # doubles for systemctl, systemd-run and podman, and fake package scripts.
@@ -36,6 +40,9 @@ jobs:
 
       - name: Legacy rollback model (rename vs capture)
         run: tests/rollback-model.sh
+
+      - name: Unit waits in smoke.sh, abort and rollback in upgrade.sh
+        run: tests/upgrade-model.sh
 
       - name: Settings page contract (engine pin, config/settings.json, get/apply/action)
         run: python3 -m unittest discover -s tests -p 'test_app_settings.py' -v

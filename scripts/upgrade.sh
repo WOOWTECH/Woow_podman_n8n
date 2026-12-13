@@ -13,8 +13,8 @@
 #  3. scripts/backup.sh into ~/backups/n8n/upgrade-<timestamp>/ (DB dump + installed units)
 #  4. scripts/install.sh installs the new units and restarts what changed; tests/smoke.sh
 #     waits up to 900 s because n8n migrates its database on the first start
-#  5. on failure: stop n8n, put the previous units back, restore the database from the
-#     pre-upgrade dump (n8n migrations are forward-only), start, smoke, exit 1
+#  5. on failure: stop n8n, put the previous units and ~/.config/n8n/package-dir back, restore
+#     the database from the pre-upgrade dump (n8n migrations are forward-only), start, smoke, exit 1
 # shellcheck source-path=SCRIPTDIR
 set -euo pipefail
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
@@ -95,9 +95,23 @@ bk=$("$REPO/scripts/backup.sh" --dest "$BACKUP_ROOT/upgrade-$(date +%Y%m%d-%H%M%
 [[ -f $bk/n8n-pg.dump && -d $bk/units ]] || ql_die "the pre-upgrade backup is incomplete ($bk); nothing was changed"
 
 # ---- 4. install + restart + smoke ------------------------------------------------------------------
+# Every install.sh run records its checkout in ~/.config/n8n/package-dir, and the Cockpit settings
+# page runs that checkout's scripts. Remember the pointer: it goes back with the previous units.
+pointer=$(_ql_config_root)/$APP/package-dir
+had_pointer=0 old_pointer=''
+if [[ -f $pointer ]]; then had_pointer=1 old_pointer=$(<"$pointer"); fi
+restore_pointer() {
+  if ((had_pointer)); then
+    (umask 077 && printf '%s\n' "$old_pointer" >"$pointer.tmp" && mv -f -- "$pointer.tmp" "$pointer")
+  else
+    rm -f -- "$pointer"
+  fi || ql_warn "cannot restore $pointer: the settings page may run the scripts of this checkout"
+}
+
 if ! "$REPO/scripts/install.sh" --no-start --no-smoke; then
   ql_warn "install.sh failed before anything restarted; putting the previous units back"
   ql_install_files "$bk/units" "$APP" --prune >/dev/null
+  restore_pointer
   systemctl --user daemon-reload
   ql_die "upgrade aborted; the stack still runs $cur (backup: $bk)"
 fi
@@ -119,6 +133,7 @@ ql_cleanup rollback rollback_incomplete
 ql_warn "upgrade to $tgt failed; rolling back to $cur"
 app_stop_runtime
 ql_install_files "$bk/units" "$APP" --prune >/dev/null
+restore_pointer
 systemctl --user daemon-reload
 systemctl --user start n8n-postgres.service
 QL_HEALTH_ACTIVE=1 ql_wait_container_healthy "$DB_CONTAINER" 180 || ql_die "$DB_CONTAINER did not come back"
