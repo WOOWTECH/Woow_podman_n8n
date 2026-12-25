@@ -26,8 +26,8 @@ import unittest
 REPO = Path(__file__).resolve().parents[1]
 # The engine release this package vendors: Woow_cockpit app-settings/VERSIONS. Upgrading the engine = copy
 # woow_app_settings.py and settings-stub.py again and change these lines together.
-ENGINE_VERSION = '2.0.5'
-ENGINE_SHA256 = 'ee7946dc840730c6807f2173b640c0084dd43b2e8fa00deec69771d0e6ef33d2'
+ENGINE_VERSION = '2.0.7'
+ENGINE_SHA256 = 'df31a3bc955a40f305a5c323d9d5bb94cfd4d73641ae2f12ff4aeaa935d3b530'
 STUB_SHA256 = '5c7bd0a37490c10aa7caccb4b031130f44470ad69c2fc964aa977aef7e020ee7'
 
 MANIFEST = json.loads((REPO / 'config/settings.json').read_text(encoding='utf-8'))
@@ -82,6 +82,11 @@ if tool == 'podman':
     secrets = state.setdefault('secrets', {})  # name -> labels
     if args[:2] == ['secret', 'create']:
         record(stdin=sys.stdin.read())
+        # podman 4.9.3 (Ubuntu 24.04): --replace of a missing secret and a plain create of an existing one both fail
+        if ('--replace' in args) != (args[-2] in secrets):
+            print('Error: deleting secret : : no secret data with ID' if '--replace' in args
+                  else f'Error: {args[-2]}: secret name in use', file=sys.stderr)
+            sys.exit(125)
         secrets[args[-2]] = dict(args[i + 1].split('=', 1) for i, word in enumerate(args) if word == '--label')
         save()
         sys.exit(0)
@@ -305,8 +310,9 @@ class Contract(PackageCase):
                 self.assertEqual(p.restarts(), [['--user', 'try-restart', *data['restart']]] if data['restart'] else [])
                 if field['storage']['kind'] == 'podman_secret':
                     create = [c for c in p.calls('podman') if c['argv'][:2] == ['secret', 'create']]
+                    # no secret yet: engine 2.0.7 leaves out --replace, which podman 4.9.3 refuses for a missing one
                     self.assertEqual([(c['argv'], c['stdin']) for c in create],
-                                     [(['secret', 'create', '--replace', '--label', f'io.woowtech.app={APP}',
+                                     [(['secret', 'create', '--label', f'io.woowtech.app={APP}',
                                         field['storage']['name'], '-'], value)])
                     self.assertEqual(p.run('get')['values'][key], {'set': True})
                     for path in p.state.iterdir():
@@ -481,12 +487,42 @@ class N8n(PackageCase):
         # Only the main process sends invitations and password resets: SMTP changes restart n8n.service alone.
         self.assertEqual(self.p.restarts()[-1], ['--user', 'try-restart', 'n8n.service'])
 
+    def test_a_placeholder_smtp_password_is_not_passed_to_n8n(self):
+        # Like EMQX's ngrok authtoken: the placeholder (never set, or cleared on the page) is not used as a password.
+        unit = (REPO / 'quadlet/n8n.container').read_text(encoding='utf-8')
+        pre = [line.split('=', 1)[1] for line in unit.splitlines() if line.startswith('ExecStartPre=')
+               and 'n8n-smtp.env' in line]
+        self.assertEqual(len(pre), 1, pre)
+        self.assertNotIn('\\', pre[0])  # no systemd escapes to model
+        self.assertTrue(pre[0].startswith("/bin/sh -c '") and pre[0].endswith("'"), pre[0])
+        with tempfile.TemporaryDirectory() as temp:
+            temp = Path(temp)
+            podman = temp / 'podman'
+            podman.write_text('#!/bin/sh\n[ -f "$0.json" ] || { echo "Error: no such secret" >&2; exit 125; }\n'
+                              'cat "$0.json"\n', encoding='utf-8')
+            podman.chmod(0o755)
+            script = pre[0][len("/bin/sh -c '"):-1].replace('%t', str(temp)).replace('/usr/bin/podman', str(podman))
+            inspect = lambda labels: json.dumps([{'ID': 'f00d', 'Spec': {'Name': 'n8n-smtp-password',
+                                                                        'Labels': labels}}], indent=4)
+            for labels, expected in (({'io.woowtech.app': APP, 'io.woowtech.placeholder': 'true'}, ''),
+                                     ({'io.woowtech.app': APP}, 'N8N_SMTP_PASS_FILE=/run/secrets/n8n-smtp-password\n'),
+                                     (None, 'N8N_SMTP_PASS_FILE=/run/secrets/n8n-smtp-password\n')):
+                with self.subTest(labels=labels):
+                    json_file = temp / 'podman.json'
+                    if labels is None:
+                        json_file.unlink(missing_ok=True)
+                    else:
+                        json_file.write_text(inspect(labels) + '\n', encoding='utf-8')
+                    subprocess.run(['/bin/sh', '-c', script], check=True)
+                    self.assertEqual((temp / 'n8n-smtp.env').read_text(encoding='utf-8'), expected)
+
     def test_smtp_password_is_a_mounted_secret_with_a_placeholder(self):
         field = fields()['smtp_password']
         self.assertEqual(field['storage'], {'kind': 'podman_secret', 'name': 'n8n-smtp-password'})
         unit = (REPO / 'quadlet/n8n.container').read_text(encoding='utf-8')
         self.assertIn('\nSecret=n8n-smtp-password,type=mount,target=n8n-smtp-password\n', unit)
-        self.assertIn('\nEnvironment=N8N_SMTP_PASS_FILE=/run/secrets/n8n-smtp-password\n', unit)
+        self.assertNotIn('\nEnvironment=N8N_SMTP_PASS_FILE=', unit)  # only through %t/n8n-smtp.env (next test)
+        self.assertIn('\nEnvironmentFile=%t/n8n-smtp.env\n', unit)
         self.assertRegex((REPO / 'scripts/app.sh').read_text(encoding='utf-8'), r'(?m)^SECRET_SMTP=n8n-smtp-password$')
         install = (REPO / 'scripts/install.sh').read_text(encoding='utf-8')
         # The placeholder exists before any unit that mounts it is installed or started.

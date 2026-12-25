@@ -107,7 +107,7 @@ scripts/install.sh --public-url https://n8n.example.com/
 | `n8n-db-password` | PostgreSQL 使用 `POSTGRES_PASSWORD`；n8n 透過檔案掛載讀取 |
 | `n8n-runners-auth-token` | n8n 透過檔案讀取，runner launcher 透過 secret 環境變數讀取；internal 模式仍需建立 |
 | `n8n-valkey-password` | 選用 queue 模式時建立，由 n8n 與 Valkey 以掛載檔案讀取 |
-| `n8n-smtp-password` | 選用的 SMTP 登入密碼，以掛載檔案給 n8n（`N8N_SMTP_PASS_FILE`）；在設定頁設定之前是標籤 `io.woowtech.placeholder=true` 的隨機佔位值 |
+| `n8n-smtp-password` | 選用的 SMTP 登入密碼，以掛載檔案給 n8n（`N8N_SMTP_PASS_FILE`）；在設定頁設定之前（或在設定頁清除之後）是標籤 `io.woowtech.placeholder=true` 的隨機佔位值；佔位值不會交給 n8n（不設 `N8N_SMTP_PASS_FILE`，登入時不送密碼） |
 
 **Task runner**：外部 runner 會把 Code 節點的 JavaScript 與 Python 放到獨立容器執行，這也是
 上游的建議做法；internal 模式下，能編輯工作流程的人就能讀到加密金鑰與所有憑證。

@@ -5,6 +5,9 @@
 
 ## 未發布
 
+- 設定引擎 2.0.7（與 Woow_cockpit `app-settings/` 逐位元組相同，測試釘選 SHA-256）：secret 還不存在時，`podman secret create` 不再加 `--replace`（podman 4.9.3／Ubuntu 24.04 遇到不存在的 secret 加 `--replace` 會失敗）；設定的背景套用失敗時（安裝程式結束碼不是 0，或 try-restart 後服務沒有起來），自動把這次改過的 env 鍵改回原值，再重新執行安裝程式或重新啟動服務（被失敗的重啟停下的服務會再啟動），頁面顯示「已回退」，不再提供「重新套用」；同一次儲存的密碼欄不會改回，訊息會寫明。改回也失敗時保留這次的新值，可以按「重新套用」。需要 Cockpit 認得引擎 2.0.7（BOUND_REPLAY_ENGINES 含 2.0.7）的版本，請先更新 Cockpit 再更新這個套件。
+- 清除 SMTP 密碼後真的不送密碼（比照 EMQX 的 ngrok authtoken）：`n8n.service` 每次啟動前檢查 `n8n-smtp-password`，是佔位值（從沒設定，或在設定頁清除後；標籤 `io.woowtech.placeholder=true`）時不設 `N8N_SMTP_PASS_FILE`，n8n 登入寄信伺服器時不送密碼；有設定時照舊以檔案讀取。原本清除後 n8n 會讀到隨機佔位值並拿它當密碼送出。做法：`quadlet/n8n.container` 的 `ExecStartPre` 寫 `%t/n8n-smtp.env`，容器以 `EnvironmentFile=` 讀入；清除後的 try-restart 就會生效，不用重新執行安裝程式。
+
 - `tests/smoke.sh` 不再把還在啟動中的 unit 當成失敗：重啟 n8n 會連帶重啟 `Requires=` 它的 worker 與 webhook 程序，兩者稍後才起來，原本只看一次的檢查會讓 `scripts/upgrade.sh` 把好的升級退掉。現在會等到 active（所有 unit 共用一個期限：`--timeout`，最多 180 秒），failed 狀態的 unit 立刻判定失敗。`scripts/upgrade.sh` 中止或退回時，也把 `~/.config/n8n/package-dir` 還原成升級前的內容（原本沒有就刪除）。這只在從另一份 checkout 升級時有幫助：照文件在原本的 checkout `git pull` 後升級，指標本來就指向新的 checkout，退回後請先把 checkout 切回原本的版本，再使用 Cockpit 設定頁。
 
 - Custom environment variables also refuse `<NAME>_FILE` for the protected names that n8n reads through `@n8n/config` (n8n 2.43.6 reads the value of `<NAME>` from the file that `<NAME>_FILE` names when `<NAME>` is not set): `EXECUTIONS_MODE_FILE`, `GENERIC_TIMEZONE_FILE`, `N8N_PORT_FILE`, `N8N_ENCRYPTION_KEY_FILE` and ten more in `config/settings.json`, also in the other spellings engine 2.0.5 treats as the same name. Wildcard entries such as `DB_*` already covered the `_FILE` names they match; other `_FILE` names, such as `CREDENTIALS_OVERWRITE_DATA_FILE`, are still accepted.
