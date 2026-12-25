@@ -108,7 +108,7 @@ units own them. `install.sh` warns about keys it ignores.
 | `n8n-db-password` | `POSTGRES_PASSWORD` for PostgreSQL; mounted as a file for n8n |
 | `n8n-runners-auth-token` | mounted as a file for n8n; passed to the separate runner launcher; required even in internal mode |
 | `n8n-valkey-password` | mounted as a file in n8n and Valkey; created when queue mode is selected |
-| `n8n-smtp-password` | optional SMTP login password, mounted as a file for n8n (`N8N_SMTP_PASS_FILE`); a random placeholder labelled `io.woowtech.placeholder=true` until it is set on the settings page |
+| `n8n-smtp-password` | optional SMTP login password, mounted as a file for n8n (`N8N_SMTP_PASS_FILE`); a random placeholder labelled `io.woowtech.placeholder=true` until it is set on the settings page (and after it is cleared there); a placeholder is never passed to n8n (`N8N_SMTP_PASS_FILE` stays unset, so n8n logs in with no password) |
 
 **Task runners.** External runners run Code-node JavaScript and Python in their own container,
 which is upstream's recommendation: in internal mode a workflow author can read the encryption
