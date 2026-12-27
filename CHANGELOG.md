@@ -5,6 +5,8 @@
 
 ## 未發布
 
+- 設定引擎 2.0.8（與 Woow_cockpit `app-settings/` 逐位元組相同，測試釘選 SHA-256）：設定變更的 `try-restart` 回報成功後，再觀察服務 15 秒；服務在這段時間停止、失敗，或被 systemd 反覆重新啟動（例如新設定讓應用一啟動就結束），也算套用失敗並自動回退（2.0.7 看不到這種情況）。有服務重新啟動的套用因此多花約 15 秒。設定頁「等待重新啟動」的提示不再列出主機上沒有的服務，也不列計時器執行的一次性工作。需要認得引擎 2.0.8 的 Cockpit（`BOUND_REPLAY_ENGINES` 含 2.0.8），請先更新 Cockpit 再更新這個套件。
+- `scripts/install.sh` 只把這台主機有裝的 runner 標記為等待重新啟動：`n8n-worker-runners.service` 只在佇列模式，`--no-runners` 時兩個都沒有。原本只要 `n8n-task-runners.json` 有變就兩個都標記，非佇列模式的主機設定頁因此一直顯示「有服務還在等待重新啟動：n8n-worker-runners.service」。安裝程式也會移除先前留下、這台主機沒有的 runner 項目，不重新啟動任何服務。
 - 設定引擎 2.0.7（與 Woow_cockpit `app-settings/` 逐位元組相同，測試釘選 SHA-256）：secret 還不存在時，`podman secret create` 不再加 `--replace`（podman 4.9.3／Ubuntu 24.04 遇到不存在的 secret 加 `--replace` 會失敗）；設定的背景套用失敗時（安裝程式結束碼不是 0，或 try-restart 後服務沒有起來），自動把這次改過的 env 鍵改回原值，再重新執行安裝程式或重新啟動服務（被失敗的重啟停下的服務會再啟動），頁面顯示「已回退」，不再提供「重新套用」；同一次儲存的密碼欄不會改回，訊息會寫明。改回也失敗時保留這次的新值，可以按「重新套用」。需要 Cockpit 認得引擎 2.0.7（BOUND_REPLAY_ENGINES 含 2.0.7）的版本，請先更新 Cockpit 再更新這個套件。
 - 清除 SMTP 密碼後真的不送密碼（比照 EMQX 的 ngrok authtoken）：`n8n.service` 每次啟動前檢查 `n8n-smtp-password`，是佔位值（從沒設定，或在設定頁清除後；標籤 `io.woowtech.placeholder=true`）時不設 `N8N_SMTP_PASS_FILE`，n8n 登入寄信伺服器時不送密碼；有設定時照舊以檔案讀取。原本清除後 n8n 會讀到隨機佔位值並拿它當密碼送出。做法：`quadlet/n8n.container` 的 `ExecStartPre` 寫 `%t/n8n-smtp.env`，容器以 `EnvironmentFile=` 讀入；清除後的 try-restart 就會生效，不用重新執行安裝程式。
 
