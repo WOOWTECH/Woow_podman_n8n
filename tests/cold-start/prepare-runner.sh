@@ -41,6 +41,25 @@ fact podman_version "$(podman --version)"
 fact systemd_version "$(systemctl --version | head -n1)"
 [[ -x /usr/libexec/podman/quadlet ]] || { echo 'Quadlet generator missing' >&2; exit 1; }
 
+# ---- session environment ---------------------------------------------------------------------
+# The runner image exports the runner user's XDG_RUNTIME_DIR and XDG_CONFIG_HOME system-wide
+# (pam_env reads /etc/environment). Every user manager started through PAM would inherit them:
+# the test user's Quadlet generator would look for units in the runner's home and podman inside
+# the health-check units would use the runner's runtime directory. No WOOWTECH device sets them,
+# so drop them (names recorded) before the test user's manager starts.
+removed=''
+for f in /etc/environment /etc/security/pam_env.conf /etc/environment.d/*.conf; do
+  [[ -f $f ]] || continue
+  names=$(sudo grep -oE '^[[:space:]]*(export[[:space:]]+)?(XDG_[A-Z_]+|DBUS_SESSION_BUS_ADDRESS)\b' "$f" | awk '{print $NF}' | paste -sd' ' - || true)
+  [[ -n $names ]] || continue
+  sudo sed -i -E '/^[[:space:]]*(export[[:space:]]+)?(XDG_[A-Z_]+|DBUS_SESSION_BUS_ADDRESS)\b/d' "$f"
+  removed+="$f: $names; "
+done
+fact removed_session_variables "${removed:-none}"
+# recorded only: a DefaultEnvironment= of the service managers would also reach the test manager
+fact default_environment_xdg "$(sudo grep -hoE 'XDG_[A-Z_]+=' /etc/systemd/user.conf /etc/systemd/user.conf.d/*.conf \
+  /etc/systemd/system.conf /etc/systemd/system.conf.d/*.conf 2>/dev/null | paste -sd' ' - || true)"
+
 # ---- the test user: rootless prerequisites and linger ----------------------------------------
 if ! id "$CS_USER" >/dev/null 2>&1; then
   sudo useradd --create-home --shell /bin/bash "$CS_USER"
@@ -60,6 +79,12 @@ CS_UID=$uid
 # shellcheck source=tests/cold-start/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 fact linger "$(loginctl show-user "$CS_USER" -p Linger --value)"
+# the manager's own environment is what generators and health-check units get
+menv=$(as_user systemctl --user show-environment)
+fact user_manager_runtime_dir "$(sed -n 's/^XDG_RUNTIME_DIR=//p' <<<"$menv")"
+fact user_manager_xdg_names "$(grep -oE '^XDG_[A-Z_]+' <<<"$menv" | paste -sd' ' - || true)"
+grep -qx "XDG_RUNTIME_DIR=/run/user/$uid" <<<"$menv" || { echo "the test user's manager has the wrong runtime directory" >&2; exit 1; }
+if grep -qE '^XDG_(CONFIG|DATA|CACHE|STATE)_HOME=' <<<"$menv"; then echo "the test user's manager inherited XDG_*_HOME" >&2; exit 1; fi
 
 # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor on some kernels.
 if as_user podman unshare true >"$CS_OUT/logs/prepare-userns.log" 2>&1; then

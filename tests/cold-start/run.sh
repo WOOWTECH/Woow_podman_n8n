@@ -92,12 +92,13 @@ stage() {
 }
 
 seed_images() { # seed_images <commit>
-  local entry ref id tag got attempt
+  local entry ref id tag got attempt pins
   for entry in "${IMAGES[@]}"; do
     read -r ref id tag <<<"$entry"
     # the package must pin exactly the tag this harness seeds
-    git -C "$ROOT" grep -h -F "Image=$tag" "$1" -- quadlet | grep -q -x -F "Image=$tag" \
-      || { echo "the package does not pin $tag"; return 1; }
+    # (no grep -q at the end of a pipe: with pipefail an early exit fails the writer)
+    pins=$(git -C "$ROOT" grep -h -F "Image=$tag" "$1" -- quadlet || true)
+    grep -q -x -F "Image=$tag" <<<"$pins" || { echo "the package does not pin $tag"; return 1; }
     got=''
     for attempt in 1 2 3 4; do
       got=$(as_user podman pull -q "$ref" | tail -n1) && [[ -n $got ]] && break
