@@ -56,10 +56,9 @@ for _ in $(seq 1 60); do
   sleep 1
 done
 sudo test -S "/run/user/$uid/systemd/private" || { echo 'the user manager of the test user did not start' >&2; exit 1; }
-as_user() {
-  sudo -u "$CS_USER" -H env XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
-    bash -c 'cd "$HOME" && exec "$@"' bash "$@"
-}
+CS_UID=$uid
+# shellcheck source=tests/cold-start/lib.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 fact linger "$(loginctl show-user "$CS_USER" -p Linger --value)"
 
 # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor on some kernels.

@@ -29,11 +29,8 @@ mkdir -p "$OUT"
 REF=docker.io/valkey/valkey@sha256:ac81eb0a7b37e054000af8fdd5e6c3eb17249caa71eba79c003a145e518415e5
 ID=650ff8153447d257696648bc63a77522cf6e760145be45ce65a408a918229915
 
-as_user() {
-  sudo -u "$CS_USER" -H env XDG_RUNTIME_DIR="/run/user/$CS_UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$CS_UID/bus" \
-    bash -c 'cd "$HOME" && exec "$@"' bash "$@"
-}
-now_ms() { date +%s%3N; }
+# shellcheck source=tests/cold-start/lib.sh
+. "$HERE/lib.sh"
 
 got=''
 for attempt in 1 2 3 4; do

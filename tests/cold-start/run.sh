@@ -59,11 +59,8 @@ IMAGES=(
   'docker.io/valkey/valkey@sha256:ac81eb0a7b37e054000af8fdd5e6c3eb17249caa71eba79c003a145e518415e5 650ff8153447d257696648bc63a77522cf6e760145be45ce65a408a918229915 docker.io/valkey/valkey:8.1.11-alpine'
 )
 
-as_user() {
-  sudo -u "$CS_USER" -H env XDG_RUNTIME_DIR="/run/user/$CS_UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$CS_UID/bus" \
-    bash -c 'cd "$HOME" && exec "$@"' bash "$@"
-}
-now_ms() { date +%s%3N; }
+# shellcheck source=tests/cold-start/lib.sh
+. "$HERE/lib.sh"
 say() { printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 
 # step <name> <command...>: full output to logs/<name>.log, one line on the console, rc recorded.
@@ -94,13 +91,13 @@ stage() {
   git -C "$ROOT" archive --format=tar "$1" | as_user tar -x -C "$dir"
 }
 
-seed_images() {
-  local entry ref id tag got attempt pin dir=$UHOME/pkg-$1
+seed_images() { # seed_images <commit>
+  local entry ref id tag got attempt
   for entry in "${IMAGES[@]}"; do
     read -r ref id tag <<<"$entry"
     # the package must pin exactly the tag this harness seeds
-    pin=$(grep -h "^Image=$tag\$" "$dir"/quadlet/*.container "$dir"/quadlet/optional/*.container "$dir"/quadlet/queue/*.container | head -n1)
-    [[ -n $pin ]] || { echo "the package does not pin $tag"; return 1; }
+    git -C "$ROOT" grep -h -F "Image=$tag" "$1" -- quadlet | grep -q -x -F "Image=$tag" \
+      || { echo "the package does not pin $tag"; return 1; }
     got=''
     for attempt in 1 2 3 4; do
       got=$(as_user podman pull -q "$ref" | tail -n1) && [[ -n $got ]] && break
@@ -203,6 +200,8 @@ cycle() { # cycle <label> <n>
   if ((n % 2 == 1)); then kind=target; else kind=user-manager; fi
   dir=$CS_OUT/cycles/$label-$n
   mkdir -p "$dir"
+  # container IDs name the health-check units in the journal
+  as_user podman ps -a --no-trunc --filter label=io.woowtech.app=n8n --format '{{.ID}} {{.Names}}' >"$dir/containers-before.txt" 2>&1
   say "cold start $label-$n ($kind): stopping"
   t_stop=$(now_ms)
   if [[ $kind == target ]]; then
@@ -237,6 +236,7 @@ cycle() { # cycle <label> <n>
   fi
   local ready=yes
   wait_ready "$dir/ready.json" || ready=no
+  as_user podman ps -a --no-trunc --filter label=io.woowtech.app=n8n --format '{{.ID}} {{.Names}}' >"$dir/containers-ready.txt" 2>&1
   markers >"$dir/markers.txt" 2>&1
   say "cold start $label-$n: ready=$ready; watching $OBSERVE s"
   sleep "$OBSERVE"
@@ -331,7 +331,7 @@ record_units() { # the generated units of the stack, as systemd runs them (no se
 case $variant in
   before)
     step stage-main stage "$BASE_SHA" main || exit 1
-    step seed-images seed_images main || exit 1
+    step seed-images seed_images "$BASE_SHA" || exit 1
     install_at main || failed=1
     if ((!failed)); then
       step units-main record_units
@@ -342,7 +342,8 @@ case $variant in
   upgrade)
     step stage-main stage "$BASE_SHA" main || exit 1
     step stage-fix stage "$HEAD_SHA" fix || exit 1
-    step seed-images seed_images fix || exit 1
+    step seed-images seed_images "$BASE_SHA" || exit 1
+    step seed-images-fix seed_images "$HEAD_SHA" || exit 1
     install_at main || failed=1
     if ((!failed)) && step upgrade-fix as_user "$UHOME/pkg-fix/scripts/upgrade.sh" --yes; then
       step units-fix record_units
@@ -352,7 +353,7 @@ case $variant in
     ;;
   fresh)
     step stage-fix stage "$HEAD_SHA" fix || exit 1
-    step seed-images seed_images fix || exit 1
+    step seed-images seed_images "$HEAD_SHA" || exit 1
     step dev-reload-readers dev_reload_readers
     step image-tools image_tools
     install_at fix || failed=1

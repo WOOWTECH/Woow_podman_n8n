@@ -67,21 +67,19 @@ def read_text(path):
     return path.read_text(errors='replace').strip() if path.exists() else ''
 
 
-def id_map(cycle_dir, earlier_dir):
+def id_map(cycle_dir):
     ids = {}
-    for d in (earlier_dir, cycle_dir):
-        if d is None:
-            continue
-        for line in read_text(d / 'containers.txt').splitlines():
+    for name in ('containers-before.txt', 'containers-ready.txt', 'containers.txt'):
+        for line in read_text(cycle_dir / name).splitlines():
             parts = line.split()
             if len(parts) == 2 and re.fullmatch(r'[0-9a-f]{64}', parts[0]):
                 ids[parts[0]] = parts[1]
     return ids
 
 
-def judge_cycle(out, rec, earlier, strict):
+def judge_cycle(out, rec, strict):
     d = out / rec['dir']
-    ids = id_map(d, out / earlier['dir'] if earlier else None)
+    ids = id_map(d)
     journal = read_jsonl(d / 'journal.jsonl')
     t_stop, t_start, t_end = rec['t_stop'], rec['t_start'], rec['t_end']
     hc_start, hc_stop, unit_failures, crashed, check_output = [], [], [], {}, {'unhealthy': 0, 'starting': 0}
@@ -161,8 +159,8 @@ def report(out, variant):
     steps = read_jsonl(out / 'steps.jsonl')
     records = read_jsonl(out / 'cycles.jsonl')
     cycles = []
-    for i, rec in enumerate(records):
-        cycles.append(judge_cycle(out, rec, records[i - 1] if i else None, strict))
+    for rec in records:
+        cycles.append(judge_cycle(out, rec, strict))
     failed_steps = [s['step'] for s in steps if s.get('rc') != 0]
     expected = run.get('cycles', 5)
     res = {
