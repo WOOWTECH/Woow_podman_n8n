@@ -50,11 +50,12 @@ if ! grep -q "^$CS_USER:" /etc/subuid || ! grep -q "^$CS_USER:" /etc/subgid; the
   sudo usermod --add-subuids 300000-365535 --add-subgids 300000-365535 "$CS_USER"
 fi
 sudo loginctl enable-linger "$CS_USER"
+# /run/user/<uid> is private to the test user: look through sudo
 for _ in $(seq 1 60); do
-  [[ -S /run/user/$uid/systemd/private ]] && break
+  sudo test -S "/run/user/$uid/systemd/private" && break
   sleep 1
 done
-[[ -S /run/user/$uid/systemd/private ]] || { echo 'the user manager of the test user did not start' >&2; exit 1; }
+sudo test -S "/run/user/$uid/systemd/private" || { echo 'the user manager of the test user did not start' >&2; exit 1; }
 as_user() {
   sudo -u "$CS_USER" -H env XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
     bash -c 'cd "$HOME" && exec "$@"' bash "$@"
@@ -99,8 +100,19 @@ for _ in $(seq 1 60); do
   sleep 1
 done
 fact user_manager_before "$state"
-failed=$(as_user systemctl --user list-units --state=failed --plain --no-legend --all 2>/dev/null | awk '{print $1}' | paste -sd, -)
+failed=$(as_user systemctl --user list-units --state=failed --plain --no-legend --all 2>/dev/null | awk '{print $1}' | paste -sd' ' -)
 fact failed_user_units_before "${failed:-none}"
+# A user unit of the runner image that fails on its own (no WOOWTECH device has it) would make
+# every later "degraded" ambiguous: mask it for the test user, so it stays out of every restart
+# of the user manager too, and record it.
+if [[ $state != running && -n $failed ]]; then
+  for u in $failed; do as_user systemctl --user mask "$u" >/dev/null 2>&1 || true; done
+  as_user systemctl --user reset-failed || true
+  sleep 2
+  state=$(as_user systemctl --user is-system-running 2>/dev/null || true)
+  fact masked_runner_user_units "$failed"
+  fact user_manager_after_masking "$state"
+fi
 [[ $state == running ]] || { echo "the test user's manager is '$state' before anything was installed" >&2; exit 1; }
 fact containers_before "$(as_user podman ps -aq | grep -c . || true)"
 
