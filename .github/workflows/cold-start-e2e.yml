@@ -1,0 +1,93 @@
+# .github/workflows/cold-start-e2e.yml: real cold starts of the n8n queue stack (main process,
+# worker, webhook processor, Valkey, PostgreSQL, both task runners) on throwaway GitHub-hosted
+# Ubuntu 24.04 runners: the Ubuntu podman 4.9.3 package, Quadlet units under the systemd --user
+# manager (linger) of a dedicated test user, the package installed through scripts/install.sh.
+#
+#   podman-behaviour  how podman 4.9.3 treats health checks that run before a service is ready
+#   cold-start        before:  the main commit this branch is based on (evidence)
+#                     upgrade: that main commit, then scripts/upgrade.sh to this commit
+#                     fresh:   this commit on a clean runner
+#                     each: 5 cold starts (n8n.target stop/start, and full user-manager restarts
+#                     with a fresh runtime directory), then tests/smoke.sh
+#
+# Public sources only: this repository, the public images of release lock 2026.12.27-rc1 pulled
+# by digest. Passwords are generated in the job and masked; the results hold logs and JSON only
+# (scrubbed of the generated passwords) and are kept 7 days. See tests/cold-start/.
+name: cold-start-e2e
+
+on:
+  push:
+    branches: [fix/health-start-period-20261228]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: cold-start-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  podman-behaviour:
+    name: podman 4.9.3 health-check behaviour
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: shellcheck the harness
+        run: |
+          sudo apt-get update -qq >/dev/null
+          sudo apt-get install -y -qq shellcheck >/dev/null
+          shellcheck -x tests/cold-start/*.sh
+      - name: Prepare a rootless Podman 4.9.3 runner with a linger test user
+        run: bash tests/cold-start/prepare-runner.sh
+      - name: Experiments A-E
+        run: bash tests/cold-start/podman-behaviour.sh
+      - name: Keep the results (logs and JSON only)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: podman-behaviour
+          path: ${{ runner.temp }}/cs-out/
+          retention-days: 7
+          if-no-files-found: warn
+
+  cold-start:
+    name: cold starts (${{ matrix.variant }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [before, upgrade, fresh]
+    env:
+      VARIANT: ${{ matrix.variant }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the main commit this branch is based on
+          persist-credentials: false
+      - name: Prepare a rootless Podman 4.9.3 runner with a linger test user
+        run: bash tests/cold-start/prepare-runner.sh
+      - name: Install and cold-start the stack
+        run: bash tests/cold-start/run.sh "$VARIANT"
+      - name: Judge the cold starts
+        if: always()
+        run: python3 -I tests/cold-start/evaluate.py report "$RUNNER_TEMP/cs-out" "$VARIANT" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Scrub the generated passwords from the results
+        if: always()
+        run: python3 -I tests/cold-start/evaluate.py scrub "$RUNNER_TEMP/cs-out" "$RUNNER_TEMP/cold-start-private/secrets.txt"
+      - name: Keep the results (logs and JSON only)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cold-start-${{ matrix.variant }}
+          path: ${{ runner.temp }}/cs-out/
+          retention-days: 7
+          if-no-files-found: warn

@@ -32,15 +32,21 @@ Environment=QUEUE_BULL_REDIS_PASSWORD_FILE=/run/secrets/n8n-valkey-password
 Environment=N8N_DEFAULT_BINARY_DATA_MODE=database
 Environment=N8N_EVENTBUS_LOGWRITER_LOGFULLPATH=/home/node/.n8n/n8nEventLog-worker.log
 Environment=QUEUE_HEALTH_CHECK_ACTIVE=true
+# No crash journal in the worker: it shares the n8n user folder with the main process, so it
+# always found the main process's crash.journal and logged "Last session crashed" (see the comment
+# in n8n-webhook.container).
+Environment=N8N_DEV_RELOAD=true
 Secret=n8n-db-password,type=mount,target=n8n-db-password
 Secret=n8n-runners-auth-token,type=mount,target=n8n-runners-auth-token
 Secret=n8n-valkey-password,type=mount,target=n8n-valkey-password
 Exec=worker --concurrency=@@WORKER_CONCURRENCY@@
 Label=io.woowtech.app=n8n
 LogDriver=journald
-HealthCmd=node -e "fetch('http://127.0.0.1:5678/healthz/readiness').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+# The first check waits up to 180 s for the worker to be ready, until it has passed once (see the
+# health check comment in n8n.container); later checks are one request with a 5 s timeout.
+HealthCmd=node -e "const f=require('fs'),m='/tmp/.woow-health-passed',end=Date.now()+(f.existsSync(m)?0:180000),ok=()=>fetch('http://127.0.0.1:5678/healthz/readiness',{signal:AbortSignal.timeout(5000)}).then(r=>r.ok,()=>false);(async()=>{for(;;){if(await ok()){try{f.writeFileSync(m,'')}catch(e){}process.exit(0)}if(Date.now()>=end)process.exit(1);await new Promise(r=>setTimeout(r,1000))}})()"
 HealthInterval=30s
-HealthTimeout=10s
+HealthTimeout=190s
 HealthRetries=3
 HealthStartPeriod=180s
 PodmanArgs=--stop-timeout=60

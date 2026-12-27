@@ -5,6 +5,10 @@
 #   1. n8nio/n8n and n8nio/runners carry the same version (an upstream requirement).
 #   2. The toypark1234 fixture also renders with the optional runner sidecar, which is
 #      what that host installs (N8N_RUNNERS_MODE=external).
+#   3. Every container's health check waits for readiness until it has passed once, and its
+#      HealthTimeout is longer than that wait.
+#   4. N8N_DEV_RELOAD=true (no crash journal) is set for the worker and the webhook processor
+#      only, never for the main process.
 
 v_n8n=$(sed -n 's#^Image=docker.io/n8nio/n8n:##p' "$REPO/quadlet/n8n.container")
 v_run=$(sed -n 's#^Image=docker.io/n8nio/runners:##p' "$REPO/quadlet/optional/n8n-runners.container")
@@ -19,6 +23,64 @@ else
 fi
 
 run_variant fixture-toypark1234+optional "$REPO/tests/fixtures/toypark1234.env" "${base[@]}" "${optional[@]}"
+
+# 3. Podman 4.9.3 runs the first health check the moment a container starts, and every failing
+#    run, also inside HealthStartPeriod, fails the check's transient systemd unit (the user manager
+#    reports "degraded" until the next run). So each check waits for readiness until the container
+#    has passed once (marker /tmp/.woow-health-passed). The wait is the "timeout N" of a shell
+#    check or the "?0:<ms>" of a node check; podman 4.9.3 counts a check that took longer than
+#    HealthTimeout as failed, so HealthTimeout must be longer than the wait.
+hc_problems=''
+hc_units=0
+re_shell_wait='^timeout ([0-9]+) sh -c '
+re_node_wait='[?]0:([0-9]+)[)]'
+re_seconds='^([0-9]+)s$'
+for f in "$REPO"/quadlet/*.container "$REPO"/quadlet/optional/*.container "$REPO"/quadlet/queue/*.container; do
+  [[ -f $f ]] || continue
+  hc_units=$((hc_units + 1))
+  unit=${f#"$REPO"/}
+  cmd=$(sed -n 's/^HealthCmd=//p' "$f")
+  hc_timeout=$(sed -n 's/^HealthTimeout=//p' "$f")
+  if [[ $cmd != *'/tmp/.woow-health-passed'* ]]; then
+    hc_problems+=" $unit: HealthCmd does not wait for its first pass;"
+    continue
+  fi
+  if [[ $cmd =~ $re_shell_wait ]]; then
+    hc_wait=${BASH_REMATCH[1]}
+  elif [[ $cmd =~ $re_node_wait ]]; then
+    hc_wait=$((BASH_REMATCH[1] / 1000))
+  else
+    hc_problems+=" $unit: cannot read the wait of its HealthCmd;"
+    continue
+  fi
+  if ! [[ $hc_timeout =~ $re_seconds ]] || ((BASH_REMATCH[1] <= hc_wait)); then
+    hc_problems+=" $unit: HealthTimeout=${hc_timeout:-unset} is not longer than the ${hc_wait}s wait;"
+  fi
+done
+if [[ -z $hc_problems ]] && ((hc_units == 7)); then
+  echo "ok   health checks of all $hc_units containers wait for their first pass within HealthTimeout"
+else
+  echo "FAIL health checks ($hc_units container units):${hc_problems:- expected 7 container units}"
+  failures=$((failures + 1))
+fi
+
+# 4. N8N_DEV_RELOAD=true turns n8n's crash journal off. The worker and the webhook processor share
+#    the main process's n8n user folder and always found its crash.journal ("Last session
+#    crashed", 10 s pause); the main process keeps its journal, and there the variable would also
+#    register the editor's /dev reload endpoints.
+dev_reload_problems=''
+for f in quadlet/queue/n8n-worker.container quadlet/queue/n8n-webhook.container; do
+  grep -qx 'Environment=N8N_DEV_RELOAD=true' "$REPO/$f" || dev_reload_problems+=" $f lacks it;"
+done
+for f in quadlet/n8n.container quadlet/queue/n8n-main.fragment config/n8n.env.example; do
+  if grep -v '^[[:space:]]*#' "$REPO/$f" | grep -q 'N8N_DEV_RELOAD'; then dev_reload_problems+=" $f sets it;"; fi
+done
+if [[ -z $dev_reload_problems ]]; then
+  echo "ok   N8N_DEV_RELOAD=true only for the worker and the webhook processor"
+else
+  echo "FAIL N8N_DEV_RELOAD:$dev_reload_problems"
+  failures=$((failures + 1))
+fi
 
 # Exercise the installer's conditional staging as well as Quadlet's generated units.
 # The regular variants above never include the queue fragment or optional services.

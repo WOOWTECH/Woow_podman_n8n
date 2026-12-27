@@ -15,9 +15,11 @@ Environment=TZ=@@TZ@@
 Secret=n8n-runners-auth-token,type=env,target=N8N_RUNNERS_AUTH_TOKEN
 Label=io.woowtech.app=n8n
 LogDriver=journald
-HealthCmd=wget -q -O /dev/null http://127.0.0.1:5680/healthz || exit 1
+# The first check waits up to 60 s for the launcher, until it has passed once (see the health
+# check comment in n8n.container); later checks are one request with a 5 s timeout.
+HealthCmd=timeout 60 sh -c 'until wget -q -T 5 -O /dev/null http://127.0.0.1:5680/healthz; do test -e /tmp/.woow-health-passed && exit 1; sleep 1; done; touch /tmp/.woow-health-passed 2>/dev/null; exit 0'
 HealthInterval=30s
-HealthTimeout=5s
+HealthTimeout=70s
 HealthRetries=3
 HealthStartPeriod=60s
 PodmanArgs=--stop-timeout=60

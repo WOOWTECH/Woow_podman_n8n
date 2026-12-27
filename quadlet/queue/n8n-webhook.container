@@ -28,14 +28,25 @@ Environment=QUEUE_BULL_REDIS_PORT=6379
 Environment=QUEUE_BULL_REDIS_PASSWORD_FILE=/run/secrets/n8n-valkey-password
 Environment=N8N_DEFAULT_BINARY_DATA_MODE=database
 Environment=N8N_EVENTBUS_LOGWRITER_LOGFULLPATH=/home/node/.n8n/n8nEventLog-webhook.log
+# n8n's crash journal is the file crash.journal in the n8n user folder: a process creates it when
+# it starts and removes it when it exits cleanly; a process that finds it at start logs "Last
+# session crashed" and waits 10 s. This process shares the n8n_n8n_data volume with the main
+# process, so it always found the file of the running main process, after every clean stop too.
+# In n8n 2.43.6 N8N_DEV_RELOAD=true only turns the crash journal off in this process (its other
+# use, the editor server's hot reload, runs in the main process only); the main process keeps its
+# crash journal. Check this again when the image changes (tests/dryrun.local.sh keeps it out of
+# the main process).
+Environment=N8N_DEV_RELOAD=true
 Secret=n8n-db-password,type=mount,target=n8n-db-password
 Secret=n8n-valkey-password,type=mount,target=n8n-valkey-password
 Exec=webhook
 Label=io.woowtech.app=n8n
 LogDriver=journald
-HealthCmd=node -e "fetch('http://127.0.0.1:5678/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+# The first check waits up to 180 s for the process to answer, until it has passed once (see the
+# health check comment in n8n.container); later checks are one request with a 5 s timeout.
+HealthCmd=node -e "const f=require('fs'),m='/tmp/.woow-health-passed',end=Date.now()+(f.existsSync(m)?0:180000),ok=()=>fetch('http://127.0.0.1:5678/healthz',{signal:AbortSignal.timeout(5000)}).then(r=>r.ok,()=>false);(async()=>{for(;;){if(await ok()){try{f.writeFileSync(m,'')}catch(e){}process.exit(0)}if(Date.now()>=end)process.exit(1);await new Promise(r=>setTimeout(r,1000))}})()"
 HealthInterval=30s
-HealthTimeout=10s
+HealthTimeout=190s
 HealthRetries=3
 HealthStartPeriod=180s
 PodmanArgs=--stop-timeout=60

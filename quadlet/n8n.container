@@ -59,9 +59,17 @@ Label=io.woowtech.app=n8n
 LogDriver=journald
 # /healthz/readiness returns 200 only once the DB is connected and migrated. The image is
 # a minimal node base without curl or wget, so node itself does the request.
-HealthCmd=node -e "fetch('http://127.0.0.1:5678/healthz/readiness').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+# The first check must not fail while n8n is still starting: podman 4.9.3 runs it the moment the
+# container starts, and every failing run, also inside HealthStartPeriod (which only keeps it out
+# of the unhealthy count), fails the check's transient systemd unit and leaves the user manager
+# "degraded" until the next run. So until the container has passed one check (the marker file
+# /tmp/.woow-health-passed goes away with the container), a check waits up to 300 s for
+# readiness instead of failing at once; after that, each check is one request with a 5 s timeout,
+# as before. HealthTimeout must stay longer than that wait: podman 4.9.3 counts a check that took
+# longer than HealthTimeout as failed (tests/dryrun.local.sh checks it).
+HealthCmd=node -e "const f=require('fs'),m='/tmp/.woow-health-passed',end=Date.now()+(f.existsSync(m)?0:300000),ok=()=>fetch('http://127.0.0.1:5678/healthz/readiness',{signal:AbortSignal.timeout(5000)}).then(r=>r.ok,()=>false);(async()=>{for(;;){if(await ok()){try{f.writeFileSync(m,'')}catch(e){}process.exit(0)}if(Date.now()>=end)process.exit(1);await new Promise(r=>setTimeout(r,1000))}})()"
 HealthInterval=30s
-HealthTimeout=10s
+HealthTimeout=310s
 HealthRetries=3
 # The first start after a version upgrade runs DB migrations.
 HealthStartPeriod=900s

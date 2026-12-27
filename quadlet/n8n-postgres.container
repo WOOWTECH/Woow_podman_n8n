@@ -17,9 +17,12 @@ Environment=POSTGRES_DB=n8n
 Secret=n8n-db-password,type=env,target=POSTGRES_PASSWORD
 Label=io.woowtech.app=n8n
 LogDriver=journald
-HealthCmd=pg_isready -U n8n -d n8n
+# Over TCP, as n8n connects: the entrypoint's temporary server of a first start (initdb) listens
+# on the socket only. The first check waits up to 60 s for the server, until it has passed once
+# (see the health check comment in n8n.container); later checks are one pg_isready.
+HealthCmd=timeout 60 sh -c 'until pg_isready -q -h 127.0.0.1 -U n8n -d n8n; do test -e /tmp/.woow-health-passed && exit 1; sleep 1; done; touch /tmp/.woow-health-passed 2>/dev/null; exit 0'
 HealthInterval=10s
-HealthTimeout=5s
+HealthTimeout=70s
 HealthRetries=5
 HealthStartPeriod=60s
 # Quadlet 4.9.3 has no StopTimeout= key; the generated ExecStop (podman rm -f) honours this.
