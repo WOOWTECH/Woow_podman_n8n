@@ -117,8 +117,26 @@ if ((topology_changed)) && [[ $dry != 1 ]]; then
 fi
 changed=$(ql_install_files "$WORK/out" "$APP" --prune)
 [[ -z $changed ]] || ql_info "changed: $(tr '\n' ' ' <<<"$changed")"
+# Only the runner sidecars this install has (n8n-worker-runners in queue mode, neither with
+# --no-runners): quadlet-lib keeps any unit it is told about in pending-restart until
+# ql_apply_units restarts it, and a unit the host does not have never is, so the Cockpit settings
+# page would show "waiting for a restart" for ever. Also drops such an entry an earlier install
+# left behind; it restarts nothing.
+if [[ $dry != 1 ]]; then
+  pending=$APP_STATE_DIR/pending-restart
+  for unit in n8n-runners.service n8n-worker-runners.service; do
+    if ! app_installed_file "${unit%.service}.container" && [[ -f $pending ]] && grep -qxF "$unit" "$pending"; then
+      sed -i "/^${unit//./\\.}\$/d" "$pending" || ql_die "cannot update $pending"
+      [[ -s $pending ]] || rm -f -- "$pending"
+    fi
+  done
+fi
 if [[ $changed == *config/n8n-task-runners.json* ]]; then
-  ql_mark_changed "$APP" n8n-runners.service n8n-worker-runners.service
+  runner_units=()
+  for unit in n8n-runners.service n8n-worker-runners.service; do
+    if [[ $dry == 1 ]] || app_installed_file "${unit%.service}.container"; then runner_units+=("$unit"); fi
+  done
+  ((${#runner_units[@]} == 0)) || ql_mark_changed "$APP" "${runner_units[@]}"
 fi
 if [[ $changed == *config/start-valkey.sh* ]]; then
   ql_mark_changed "$APP" n8n-valkey.service
