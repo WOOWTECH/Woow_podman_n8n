@@ -21,7 +21,7 @@ LogDriver=journald
 # on the socket only. The first check of a container waits up to 60 s for the server; every probe
 # has its own 5 s limit; after the first pass, or when the first 60 s ended without one, a check is
 # a single probe (see the health check comment in n8n.container).
-HealthCmd=timeout 60 sh -c 'until timeout 5 pg_isready -q -h 127.0.0.1 -U n8n -d n8n; do test -e /tmp/.woow-health-passed && exit 1; test -e /tmp/.woow-health-waited && exit 1; sleep 1; done; touch /tmp/.woow-health-passed 2>/dev/null; exit 0' || { test -e /tmp/.woow-health-passed || touch /tmp/.woow-health-waited 2>/dev/null; exit 1; }
+HealthCmd=if test -e /tmp/.woow-health-passed || test -e /tmp/.woow-health-waited; then timeout 5 pg_isready -q -h 127.0.0.1 -U n8n -d n8n || false; else timeout 60 sh -c 'until timeout 5 pg_isready -q -h 127.0.0.1 -U n8n -d n8n; do sleep 1; done' || { test -e /tmp/.woow-health-passed || touch /tmp/.woow-health-waited 2>/dev/null; false; }; fi && { touch /tmp/.woow-health-passed 2>/dev/null; true; }
 HealthInterval=10s
 HealthTimeout=70s
 HealthRetries=5

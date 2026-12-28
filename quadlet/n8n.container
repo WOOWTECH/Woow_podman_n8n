@@ -67,13 +67,18 @@ LogDriver=journald
 # 300 s). Every probe is one request with its own 5 s limit. Two marker files in the container's
 # /tmp (they go away with the container) end the waiting: /tmp/.woow-health-passed after the
 # first pass, /tmp/.woow-health-waited when the first 300 s ended without one (a longer start,
-# for example long database migrations after an upgrade). With either marker, a check is a
-# single probe: a later failure is seen at once, and a start longer than 300 s gets one failed
-# check at 300 s and then a quick check every 30 s until n8n answers (HealthStartPeriod keeps
-# those out of the unhealthy count). HealthTimeout stays longer than the wait plus one probe:
-# podman 4.9.3 counts a check that took longer than HealthTimeout as failed (tests/dryrun.local.sh
-# checks it).
-HealthCmd=node -e "process.exitCode=1;const f=require('fs'),p='/tmp/.woow-health-passed',w='/tmp/.woow-health-waited',q=()=>f.existsSync(p)||f.existsSync(w),end=Date.now()+(q()?0:300000),ok=()=>fetch('http://127.0.0.1:5678/healthz/readiness',{signal:AbortSignal.timeout(5000)}).then(r=>r.ok,()=>false);(async()=>{for(;;){if(await ok()){try{f.writeFileSync(p,'')}catch(e){}process.exit(0)}if(q())process.exit(1);if(Date.now()>=end){try{f.writeFileSync(w,'')}catch(e){}process.exit(1)}await new Promise(r=>setTimeout(r,1000))}})()"
+# for example long database migrations after an upgrade). A check looks for them once, when it
+# starts: with either marker it is a single probe, without one it waits until its own probe
+# passes or its wait is over (a marker that another check writes meanwhile, such as the start
+# gates of the worker and the webhook processor, does not fail a wait that is running). So a
+# later failure is seen at once, and a start longer than 300 s gets one failed check at 300 s
+# and then a quick check every 30 s until n8n answers: HealthStartPeriod (900 s here) keeps those
+# out of the unhealthy count, but each one fails its transient unit, so the user manager shows
+# "degraded" while such a start lasts. In the other containers the start period equals the
+# wait, so there a failure after the wait counts toward unhealthy at once. HealthTimeout stays
+# longer than the wait plus one probe: podman 4.9.3 counts a check that took longer than
+# HealthTimeout as failed (tests/dryrun.local.sh checks it).
+HealthCmd=node -e "process.exitCode=1;const f=require('fs'),p='/tmp/.woow-health-passed',w='/tmp/.woow-health-waited',m=f.existsSync(p)||f.existsSync(w),end=Date.now()+(m?0:300000),ok=()=>fetch('http://127.0.0.1:5678/healthz/readiness',{signal:AbortSignal.timeout(5000)}).then(r=>r.ok,()=>false);(async()=>{for(;;){if(await ok()){try{f.writeFileSync(p,'')}catch(e){}process.exit(0)}if(m)process.exit(1);if(Date.now()>=end){try{f.writeFileSync(w,'')}catch(e){}process.exit(1)}await new Promise(r=>setTimeout(r,1000))}})()"
 HealthInterval=30s
 HealthTimeout=310s
 HealthRetries=3

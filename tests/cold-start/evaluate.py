@@ -17,10 +17,14 @@ Requirements for each cold start of the variants that carry the change (upgrade,
   - the user manager never reported "degraded" and had no failed unit while the stack started
     and during the watch that follows, and it reports "running" at the end
   - every container became healthy and every unit active, and left its first-pass marker
-  - after a clean stop (podman removed every container of the stack before the start) no n8n
-    process logged "Last session crashed"; after a stop that cut the stack off (containers left
-    for the next start to remove: their processes were killed, the main process did not exit
-    cleanly) the main process logs it exactly once and no other process does
+  - no n8n process logged "Last session crashed"
+  - the stop let the stack end cleanly: a stop of n8n.target removed every container before the
+    start (a container still there was cut off: its processes were killed with the unit) and no
+    n8n unit failed; a stop of the whole user manager (a reboot; Ubuntu gives it 5 s in all)
+    removed PostgreSQL, Valkey, the main process, the worker and the webhook processor before
+    the limit, and the only n8n units that may fail in it are the worker and the task runners,
+    with exit-code, after their unit logged "the user manager is stopping: <unit> gets N s" (the
+    units kill them on purpose then); the task runners, which hold no state, are reported
 for n8n-worker.service and n8n-webhook.service, each restarted alone with the stack running:
   - the main process's crash.journal is there before and after the restart
   - no failed health-check unit, no "degraded", no "Last session crashed", healthy again, "running"
@@ -40,6 +44,13 @@ from pathlib import Path
 CONTAINERS = ['n8n-postgres', 'n8n-valkey', 'n8n', 'n8n-runners', 'n8n-worker-runners', 'n8n-worker', 'n8n-webhook']
 HC_FAILED = re.compile(r"^([0-9a-f]{64})(-startup)?\.service: Failed with result '([^']+)'")
 UNIT_FAILED = re.compile(r"^(n8n[-a-z]*\.(?:service|target)): Failed with result '([^']+)'")
+MAIN_EXITED = re.compile(r'^(n8n[-a-z]*)\.service: Main process exited, code=(\w+), status=(\S+)')
+# the units' own line when the whole user manager stops (quadlet/queue/n8n-worker.container)
+EARLY_STOP = re.compile(r'^the user manager is stopping: (n8n[-a-z]*) gets ([0-9]+) s$')
+EARLY_STOP_UNITS = ('n8n-worker', 'n8n-runners', 'n8n-worker-runners')
+# a stop of the whole user manager must still end these cleanly (state, the crash journal, the
+# webhook processor's own clean exit); the task runners hold no state
+CLEAN_IN_A_REBOOT = ('n8n-postgres', 'n8n-valkey', 'n8n', 'n8n-worker', 'n8n-webhook')
 STOPPING = re.compile(r'^Stopping (n8n[-a-z]*)\.service\b')
 EVENT = re.compile(r'\bcontainer (died|health_status) ([0-9a-f]{64})\b')
 REMOVED = re.compile(r'\bcontainer remove ([0-9a-f]{64})\b')
@@ -166,8 +177,9 @@ def clean_window(r):
 
 def stop_analysis(d, rec, ids):
     """The stop phase of a cold start: health-check units that failed between the stop and the start,
-    and per container the time from its unit's "Stopping" to the container's death, plus the last
-    timer-driven check (a health_status event of the "<id>.service" unit) before the stop."""
+    per container the time from its unit's "Stopping" to the container's death, plus the last
+    timer-driven check (a health_status event of the "<id>.service" unit) before the stop; the n8n
+    units that failed in the stop, how their main processes ended, and the units' early stops."""
     t_stop, t_start = rec['t_stop'], rec['t_start']
     before_stop = {}
     for line in read_text(d / 'containers-before.txt').splitlines():
@@ -176,10 +188,24 @@ def stop_analysis(d, rec, ids):
             before_stop[parts[0]] = parts[1]
     removed = set()
     failures, windows = [], {c: {} for c in CONTAINERS}
+    unit_failures, exits, early = [], {}, {}
     for e in read_jsonl(d / 'journal.jsonl'):
         t, msg, unit = e.get('t', 0), e.get('msg', ''), e.get('unit', '')
         if t >= t_start:
             break
+        if t >= t_stop:
+            m = UNIT_FAILED.match(msg)
+            if m:
+                unit_failures.append({'unit': m.group(1), 'result': m.group(2), 'seconds_after_stop': secs(t, t_stop)})
+                continue
+            m = MAIN_EXITED.match(msg)
+            if m:
+                exits[m.group(1)] = f'{m.group(2)}/{m.group(3)}'
+                continue
+            m = EARLY_STOP.match(msg.strip())
+            if m:
+                early[m.group(1)] = {'seconds': int(m.group(2)), 'at': secs(t, t_stop)}
+                continue
         m = REMOVED.search(msg)
         if m and t >= t_stop:
             removed.add(m.group(1))
@@ -207,7 +233,8 @@ def stop_analysis(d, rec, ids):
     # A clean stop ends with podman removing every container (Quadlet's ExecStop/ExecStopPost).
     # A container still there at the start was cut off: its processes were killed with the unit.
     left = sorted({name for cid, name in before_stop.items() if cid not in removed})
-    return failures, windows, left
+    return {'failures': failures, 'windows': windows, 'left': left, 'unit_failures': unit_failures,
+            'main_process_exits': exits, 'early_stops': early}
 
 
 def manager_end(d):
@@ -230,23 +257,34 @@ def judge_cycle(out, rec, strict):
     d = out / rec['dir']
     ids = id_map(d)
     r = window_common(d, rec['t_start'], rec['t_end'], ids, rec.get('ready'))
-    stop_failures, windows, left = stop_analysis(d, rec, ids)
-    # "Last session crashed" is right only for a main process that did not exit cleanly: its
-    # container was still there at the start (cut off). The worker and the webhook processor have
-    # no crash journal of their own (N8N_DEV_RELOAD=true) and must never log it.
-    expected = {'n8n': 1} if 'n8n' in left else {}
+    st = stop_analysis(d, rec, ids)
+    left = st['left']
+    # A stop of n8n.target must remove every container. A stop of the whole user manager (a reboot:
+    # 5 s in all) must remove those that hold state or the crash journal; the units stop the worker
+    # (1 s) and the task runners (at once) early then, and only those may fail, with exit-code.
+    if rec['kind'] == 'target':
+        must, may_fail = CONTAINERS, set()
+    else:
+        must, may_fail = CLEAN_IN_A_REBOOT, {u for u in EARLY_STOP_UNITS if u in st['early_stops']}
+    cut_off = [c for c in left if c in must]
+    bad_failures = [f for f in st['unit_failures']
+                    if not (f['unit'].removesuffix('.service') in may_fail and f['result'] == 'exit-code')]
     result = {'cycle': f"{rec['label']}-{rec['n']}", 'kind': rec['kind'], **r,
               'crash_journal_after_stop': rec.get('crash_journal_after_stop'),
               'stop_clean': not left, 'containers_cut_off_by_the_stop': left,
-              'last_session_crashed_expected': expected,
-              'stop_phase_health_check_unit_failures': stop_failures, 'stop_windows': windows}
+              'cut_off_but_must_stop_cleanly': cut_off,
+              'n8n_unit_failures_in_the_stop': st['unit_failures'], 'n8n_unit_failures_in_the_stop_not_allowed': bad_failures,
+              'main_process_exits_in_the_stop': st['main_process_exits'], 'early_stops': st['early_stops'],
+              'stop_phase_health_check_unit_failures': st['failures'], 'stop_windows': st['windows']}
     if rec['kind'] == 'user-manager':
         result['manager_end'] = manager_end(d)
     # the changed units mark a container's first passed check in its /tmp (the base has no marker)
     markers = r['passed_check_marker']
     markers_ok = not strict or (len(markers) == len(CONTAINERS) and all(v == 'yes' for v in markers.values()))
-    result['pass'] = (clean_window(r) and not r['n8n_unit_failures'] and r['last_session_crashed'] == expected
-                      and markers_ok and (not strict or not stop_failures))
+    stop_ok = not cut_off and not bad_failures and not st['failures']
+    result['stop_ok'] = stop_ok
+    result['pass'] = (clean_window(r) and not r['n8n_unit_failures'] and not r['last_session_crashed']
+                      and markers_ok and (not strict or stop_ok))
     return result
 
 
@@ -297,8 +335,9 @@ def report(out, variant):
             'health_check_unit_failures': sum(len(c['health_check_unit_failures']) for c in cycles),
             'degraded_samples': sum(c['degraded_samples'] for c in cycles),
             'last_session_crashed': sum(sum(c['last_session_crashed'].values()) for c in cycles),
-            'last_session_crashed_after_a_clean_stop': sum(sum(c['last_session_crashed'].values()) for c in cycles if c['stop_clean']),
-            'stops_that_cut_the_stack_off': sum(1 for c in cycles if not c['stop_clean']),
+            'last_session_crashed_after_a_user_manager_stop': sum(sum(c['last_session_crashed'].values()) for c in cycles if c['kind'] == 'user-manager'),
+            'stops_that_cut_a_container_off': sum(1 for c in cycles if not c['stop_clean']),
+            'stops_that_cut_off_a_container_that_must_stop_cleanly': sum(1 for c in cycles if c['cut_off_but_must_stop_cleanly']),
             'stop_phase_health_check_unit_failures': sum(len(c['stop_phase_health_check_unit_failures']) for c in cycles),
         },
     }
@@ -316,17 +355,22 @@ def report(out, variant):
              f"base {str(res['commits'].get('base'))[:12]}", '',
              '| step | rc | s |', '|---|---|---|']
     lines += [f"| {s['step']} | {s['rc']} | {s.get('seconds', '')} |" for s in steps]
-    lines += ['', '| cold start | kind | the stop | all healthy (s) | failed health-check units | degraded samples | failed units seen | final state | Last session crashed (expected) | stop phase: failed checks | pass |',
-              '|---|---|---|---|---|---|---|---|---|---|---|']
+    lines += ['', '| cold start | kind | the stop | stopped early | n8n units failed in the stop | all healthy (s) | failed health-check units | degraded samples | failed units seen | final state | Last session crashed | stop phase: failed checks | pass |',
+              '|---|---|---|---|---|---|---|---|---|---|---|---|---|']
     for c in cycles:
         worst = max((v for v in c['healthy_after_seconds'].values() if v is not None), default=None)
         hc = ', '.join(f"{f['container']} +{f['seconds_after_start']}s" for f in c['health_check_unit_failures']) or '0'
         crashed = ', '.join(f'{k} x{v}' for k, v in c['last_session_crashed'].items()) or '0'
-        want = ', '.join(f'{k} x{v}' for k, v in c['last_session_crashed_expected'].items()) or '0'
         stop = ', '.join(f"{f['container']} +{f['seconds_after_stop']}s" for f in c['stop_phase_health_check_unit_failures']) or '0'
-        how = 'clean' if c['stop_clean'] else f"cut off ({len(c['containers_cut_off_by_the_stop'])} of {len(CONTAINERS)} left)"
-        lines.append(f"| {c['cycle']} | {c['kind']} | {how} | {worst if c['ready'] else 'NOT READY'} | {hc} | {c['degraded_samples']} | "
-                     f"{' '.join(c['failed_units_seen']) or '-'} | {c['final_manager_state'] or '?'} | {crashed} ({want}) | {stop} | {'yes' if c['pass'] else 'NO'} |")
+        how = 'clean' if c['stop_clean'] else f"cut off: {' '.join(c['containers_cut_off_by_the_stop'])}"
+        early = ', '.join(f"{k} {v['seconds']} s (+{v['at']}s)" for k, v in c['early_stops'].items()) or '-'
+        exits = c['main_process_exits_in_the_stop']
+        ufail = ', '.join(f"{f['unit'].removesuffix('.service')} {f['result']}"
+                          + (f" ({exits[f['unit'].removesuffix('.service')]})" if f['unit'].removesuffix('.service') in exits else '')
+                          + ('' if f not in c['n8n_unit_failures_in_the_stop_not_allowed'] else ' NOT ALLOWED')
+                          for f in c['n8n_unit_failures_in_the_stop']) or '0'
+        lines.append(f"| {c['cycle']} | {c['kind']} | {how} | {early} | {ufail} | {worst if c['ready'] else 'NOT READY'} | {hc} | {c['degraded_samples']} | "
+                     f"{' '.join(c['failed_units_seen']) or '-'} | {c['final_manager_state'] or '?'} | {crashed} | {stop} | {'yes' if c['pass'] else 'NO'} |")
     ends = [c for c in cycles if c.get('manager_end')]
     if ends:
         lines += ['', 'User-manager stops: how the manager ended (its record; the system journal).', '']

@@ -25,12 +25,19 @@
 #      lib.sh, the cold starts' own stop): H0 with no container, H1 with a plain Quadlet container
 #      that needs 1 s to exit after SIGTERM, H2 the same with a health check and the units'
 #      ExecStop= timer line, H3 the same line without --job-mode=ignore-dependencies (as first
-#      written). Does the manager exit in order after its units stopped, or are they cut off (the
-#      container left for the next start to remove)?
-# The job fails when C, D, F2 or G does not behave as the units need (C: nothing fails; D: the
-# failure is seen and the container turns unhealthy; F2: no failed check while it stops; G: only
-# the first check waits, the later ones are quick, the container turns healthy; H2: the manager
-# exits in order and the container gets its SIGTERM and exits cleanly); A, B, E, F1, H0, H1 and
+#      written), H4 a container that does not end on SIGTERM (as the worker without DNS) with the
+#      timer line and the worker's early stop for a stopping user manager (copied from
+#      n8n-worker.container). Does the manager exit in order after its units stopped, or are they
+#      cut off (the container left for the next start to remove)?
+#   I  the units' pattern when another check writes the passed marker while a check waits (a start
+#      gate passing at the same time): a check decides once, when it starts, whether it waits, so
+#      the waiting check goes on until its own probe passes instead of failing
+# The job fails when C, D, F2, G, H2, H4 or I does not behave as the units need (C: nothing fails;
+# D: the failure is seen and the container turns unhealthy; F2: no failed check while it stops;
+# G: only the first check waits, the later ones are quick, the container turns healthy; H2: the
+# manager exits in order and the container gets its SIGTERM and exits cleanly; H4: the early stop
+# runs, the container is stopped and removed and the manager exits in order before the limit;
+# I: neither the waiting timer check nor the waiting manual check fails); A, B, E, F1, H0, H1 and
 # H3 are recorded as found.
 # shellcheck disable=SC2024 # the logs belong to the runner user; sudo only runs the command
 set -uo pipefail
@@ -91,8 +98,24 @@ experiment() {
     as_user podman healthcheck run "$name" >"$OUT/A-manual-run.txt" 2>&1
     echo "rc=$?" >>"$OUT/A-manual-run.txt"
   fi
+  if [[ $letter == I ]]; then # a manual check starts while the first check waits; 2 s later a marker appears
+    sleep 2
+    manual_check "$name" "$OUT/I-manual-run.txt" &
+    I_MANUAL_PID=$!
+    sleep 2
+    as_user podman exec "$name" touch /tmp/.woow-health-passed
+    now_ms >"$OUT/I.t_marker"
+  fi
   watch "$name" "$cid" "$secs" "$OUT/$letter.jsonl"
   echo "$t0" >"$OUT/$letter.t0"
+}
+
+manual_check() { # manual_check <name> <file>: one podman healthcheck run, its exit status and duration
+  local t rc
+  t=$(now_ms)
+  as_user podman healthcheck run "$1" >"$2" 2>&1
+  rc=$?
+  echo "rc=$rc ms=$(($(now_ms) - t))" >>"$2"
 }
 
 journal_of() { # journal_of <letter>: the user journal lines about the experiment's container
@@ -119,9 +142,10 @@ as_user podman rm -f -t 0 hc-B >/dev/null
 # its probe (the experiments run that very code, not a copy of it)
 UNIT_HC=$(sed -n 's/^HealthCmd=//p' "$HERE/../../quadlet/queue/n8n-valkey.container")
 units_hc() {
-  local hc=${UNIT_HC/#timeout 60 sh -c /timeout $1 sh -c }
+  local hc=${UNIT_HC/; else timeout 60 sh -c /; else timeout $1 sh -c }
   hc=${hc//timeout 5 \/bin\/sh \/usr\/local\/bin\/start-valkey.sh health/timeout 5 test -e /tmp/ready}
-  [[ $hc == "timeout $1 sh -c "* && $hc == *'until timeout 5 test -e /tmp/ready;'* && $hc != *start-valkey* ]] \
+  [[ $hc == "if test -e /tmp/.woow-health-passed || test -e /tmp/.woow-health-waited; then timeout 5 test -e /tmp/ready || false; else "* \
+    && $hc == *"; else timeout $1 sh -c 'until timeout 5 test -e /tmp/ready; do sleep 1; done' "* && $hc != *start-valkey* ]] \
     || { echo "cannot adapt the Valkey unit's HealthCmd: $UNIT_HC" >&2; return 1; }
   printf '%s' "$hc"
 }
@@ -164,6 +188,17 @@ done >"$OUT/G.markers" 2>&1
 journal_of G
 as_user podman rm -f -t 0 hc-G >/dev/null
 
+# I: the service is ready after 9 s; the first check (podman runs it when the container starts)
+# waits up to 30 s. A manual check starts at 2 s and the passed marker appears at 4 s, as when
+# another check passes meanwhile: both waiting checks must go on and pass once the service is
+# ready (a check looks for the markers only when it starts). No later timer run (60 s interval).
+I_MANUAL_PID=''
+experiment I 16 --health-cmd "$HC_C" --health-interval 60s --health-timeout 40s --health-retries 3 --health-start-period 30s \
+  -- 'sleep 9; touch /tmp/ready; exec sleep 600'
+if [[ -n $I_MANUAL_PID ]]; then wait "$I_MANUAL_PID"; fi
+journal_of I
+as_user podman rm -f -t 0 hc-I >/dev/null
+
 # F: Quadlet units of the test user. The container answers SIGTERM only after 8 s (the task
 # runners need about 4.5 s after their broker went away); checks every 2 s.
 stop_line=$(grep -m1 '^ExecStop=-/bin/sh -c .id=' "$HERE/../../quadlet/optional/n8n-runners.container") \
@@ -200,20 +235,29 @@ as_user rm -f .config/containers/systemd/hc-f1.container .config/containers/syst
 as_user systemctl --user daemon-reload
 
 # H: the user manager stopped as a reboot does. The container logs "got-TERM" when SIGTERM arrives
-# and "clean-exit" 1 s later; a clean stop also removes it (Quadlet's ExecStop).
+# and "clean-exit" 1 s later (H4: it goes on running, as the worker whose stop needs DNS); a clean
+# stop also removes it (Quadlet's ExecStop).
 # H3: the units' line without its --job-mode=ignore-dependencies
 plain_stop_line=${stop_line/ --job-mode=ignore-dependencies/}
 [[ $plain_stop_line != "$stop_line" ]] || { echo 'the ExecStop= timer line has no --job-mode=ignore-dependencies' >&2; exit 1; }
-h_unit() { # h_unit <n>: H1 plain; H2 health check + the units' ExecStop= timer line; H3 that line without --job-mode
+# H4: the worker's early stop while the user manager stops
+early_line=$(grep -m1 '^ExecStop=.*systemctl --user is-system-running' "$HERE/../../quadlet/queue/n8n-worker.container") \
+  || { echo 'no early-stop ExecStop= line in n8n-worker.container' >&2; exit 1; }
+h_unit() { # h_unit <n>: H1 plain; H2 health check + the units' ExecStop= timer line; H3 that line without --job-mode; H4 see above
   {
     printf '[Unit]\nDescription=user manager stop experiment H%s\n\n[Container]\n' "$1"
     printf 'Image=localhost/hc-test:1\nContainerName=hc-h%s\nLogDriver=journald\n' "$1"
     printf 'PodmanArgs=--entrypoint=/bin/sh --stop-timeout=30\n'
-    printf '%s\n' "Exec=-c 'trap \"echo got-TERM; sleep 1; echo clean-exit; exit 0\" TERM; echo started; while :; do sleep 1; done'"
+    if (($1 == 4)); then
+      printf '%s\n' "Exec=-c 'trap \"echo got-TERM\" TERM; echo started; while :; do sleep 1; done'"
+    else
+      printf '%s\n' "Exec=-c 'trap \"echo got-TERM; sleep 1; echo clean-exit; exit 0\" TERM; echo started; while :; do sleep 1; done'"
+    fi
     if (($1 >= 2)); then printf 'HealthCmd=true\nHealthInterval=2s\nHealthRetries=3\n'; fi
     printf '\n[Service]\nTimeoutStopSec=60\n'
-    if (($1 == 2)); then printf '%s\n' "$stop_line"; fi
+    if (($1 == 2 || $1 == 4)); then printf '%s\n' "$stop_line"; fi
     if (($1 == 3)); then printf '%s\n' "$plain_stop_line"; fi
+    if (($1 == 4)); then printf '%s\n' "$early_line"; fi
   } >"$OUT/hc-h$1.container"
   as_user tee ".config/containers/systemd/hc-h$1.container" <"$OUT/hc-h$1.container" >/dev/null
 }
@@ -226,7 +270,7 @@ manager_up() { # wait until the test user's manager answers again
   done
   echo "${st:-unavailable}"
 }
-for n in 0 1 2 3; do
+for n in 0 1 2 3 4; do
   mkdir -p "$OUT/H$n"
   if ((n > 0)); then
     h_unit "$n"
@@ -268,7 +312,7 @@ def load(name):
     return [json.loads(l) for l in p.read_text().splitlines() if l.strip()] if p.exists() else []
 
 summary = {'podman': version}
-for x in 'ABCDEG':
+for x in 'ABCDEGI':
     rows, journal = load(f'{x}.jsonl'), load(f'{x}-journal.jsonl')
     fails = [e['msg'][:12] + ('-startup' if '-startup.service' in e['msg'] else '') + f" at +{(e['t'] - int((out / f'{x}.t0').read_text())) / 1000:.1f}s"
              for e in journal if failed_re.match(e.get('msg', ''))]
@@ -286,6 +330,15 @@ summary['A']['manual_run_inside_start_period'] = ' '.join(manual.split())
 c, d = summary['C'], summary['D']
 c_ok = not c['transient_unit_failures'] and 'degraded' not in c['manager_states'] and 'healthy' in c['health_seen']
 d_ok = bool(d['transient_unit_failures']) and 'unhealthy' in d['health_seen']
+
+# I: the manual check that was waiting when the marker appeared, and the first (timer) check
+i = summary['I']
+i_manual = ' '.join(((out / 'I-manual-run.txt').read_text() if (out / 'I-manual-run.txt').exists() else '').split())
+mi = re.search(r'rc=(\d+) ms=(\d+)$', i_manual)
+i_t = {n: int((out / f'I.{n}').read_text()) for n in ('t0', 't_marker') if (out / f'I.{n}').exists()}
+i.update({'manual_check': i_manual, 'marker_written_at_s': round((i_t['t_marker'] - i_t['t0']) / 1000, 1) if len(i_t) == 2 else None})
+i_ok = (bool(mi) and mi.group(1) == '0' and int(mi.group(2)) >= 4000 and not i['transient_unit_failures']
+        and 'healthy' in i['health_seen'] and 'degraded' not in i['manager_states'])
 
 # G: every check podman kept (two snapshots of its last five results), with its duration
 def stamp(v):
@@ -337,7 +390,7 @@ summary['F'] = f
 
 # H: how each user-manager stop ended
 h = {}
-for n in ('0', '1', '2', '3'):
+for n in ('0', '1', '2', '3', '4'):
     hd = out / f'H{n}'
     if not hd.exists():
         continue
@@ -358,6 +411,8 @@ for n in ('0', '1', '2', '3'):
         'container_clean_exit': any('clean-exit' in l for l in lines) if n != '0' else None,
         'container_left_for_the_next_start': left if n != '0' else None,
         'manager_reached_exit': any(l.startswith('Reached target exit.target') or l.startswith('Reached target Exit the Session') for l in lines),
+        'early_stop_logged': [l.strip() for l in lines if l.startswith('the user manager is stopping:')],
+        'unit_results': [l for l in lines if l.startswith(f'hc-h{n}.service: ') and ('Failed with result' in l or 'Main process exited' in l or 'Deactivated' in l)],
         'system_journal': [f"{e.get('id', '')}: {e.get('msg', '')[:240]}" for e in system if keep.search(e.get('msg', ''))][:12],
         'crash_reports': ((hd / 'crash-reports.txt').read_text().splitlines() if (hd / 'crash-reports.txt').exists() else [])[:12],
         'manager_after_restart': (hd / 'manager-after').read_text().strip() if (hd / 'manager-after').exists() else '',
@@ -368,8 +423,11 @@ f_ok = (bool(f['F2']['container']) and f['F2']['checks_before_stop'] > 0 and not
 h2 = summary['H'].get('H2', {})
 h2_ok = (bool(h2.get('manager_exited_in_order')) and bool(h2.get('container_got_term'))
          and bool(h2.get('container_clean_exit')) and h2.get('container_left_for_the_next_start') == '')
-summary['checks_ok'] = {'C': c_ok, 'D': d_ok, 'F2': f_ok, 'G': g_ok, 'H2': h2_ok}
-summary['units_pattern_ok'] = c_ok and d_ok and f_ok and g_ok and h2_ok
+h4 = summary['H'].get('H4', {})
+h4_ok = (bool(h4.get('manager_exited_in_order')) and bool(h4.get('container_got_term'))
+         and h4.get('container_left_for_the_next_start') == '' and bool(h4.get('early_stop_logged')))
+summary['checks_ok'] = {'C': c_ok, 'D': d_ok, 'F2': f_ok, 'G': g_ok, 'H2': h2_ok, 'H4': h4_ok, 'I': i_ok}
+summary['units_pattern_ok'] = c_ok and d_ok and f_ok and g_ok and h2_ok and h4_ok and i_ok
 (out / 'summary.json').write_text(json.dumps(summary, indent=1) + '\n')
 print(json.dumps(summary, indent=1))
 sys.exit(0 if summary['units_pattern_ok'] else 1)

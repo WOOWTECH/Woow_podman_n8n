@@ -6,13 +6,17 @@
 #   2. The toypark1234 fixture also renders with the optional runner sidecar, which is
 #      what that host installs (N8N_RUNNERS_MODE=external).
 #   3. Every container's first health check waits for readiness, every probe has its own short
-#      limit, both markers end the waiting, and HealthTimeout is longer than the wait plus a probe.
+#      limit, both markers end the waiting (a check looks for them once, when it starts), and
+#      HealthTimeout is longer than the wait plus a probe.
 #   4. N8N_DEV_RELOAD=true (no crash journal) is set for the worker and the webhook processor
 #      only, never for the main process.
 #   5. Every container unit stops its health-check timer before podman stops the container,
 #      ignoring the ordering of a user-manager stop.
 #   6. The worker and the webhook processor keep the main process's crash journal across their
 #      own stop; the main process has no such lines.
+#   7. While the whole user manager stops (a reboot: 5 s in all on Ubuntu), the worker gets 1 s
+#      and the task runners none, so the main process, PostgreSQL and Valkey stop cleanly in time;
+#      those and the webhook processor always stop gracefully.
 
 v_n8n=$(sed -n 's#^Image=docker.io/n8nio/n8n:##p' "$REPO/quadlet/n8n.container")
 v_run=$(sed -n 's#^Image=docker.io/n8nio/runners:##p' "$REPO/quadlet/optional/n8n-runners.container")
@@ -32,15 +36,17 @@ run_variant fixture-toypark1234+optional "$REPO/tests/fixtures/toypark1234.env" 
 #    run, also inside HealthStartPeriod, fails the check's transient systemd unit (the user manager
 #    reports "degraded" until the next run). So a container's first check waits for readiness; the
 #    markers /tmp/.woow-health-passed (first pass) and /tmp/.woow-health-waited (the first wait
-#    ended without a pass) make every later check a single probe. The wait is the "timeout N" of a
-#    shell check or the "?0:<ms>" of a node check; every probe has its own limit ("until timeout N"
-#    of a shell check, AbortSignal.timeout(<ms>) of a node check). Podman 4.9.3 counts a check that
-#    took longer than HealthTimeout as failed, so HealthTimeout must be longer than the wait plus
-#    one probe.
+#    ended without a pass) make every later check a single probe. A check looks for the markers
+#    once, when it starts: a marker that another check writes meanwhile must not fail a wait that
+#    is running (the shell wait loop is only "until <probe>; do sleep 1; done", the node loop has
+#    no existsSync). The wait is the "else timeout N sh -c" of a shell check or the "?0:<ms>" of a
+#    node check; every probe has its own limit ("then timeout N" and "until timeout N" of a shell
+#    check, AbortSignal.timeout(<ms>) of a node check). Podman 4.9.3 counts a check that took longer
+#    than HealthTimeout as failed, so HealthTimeout must be longer than the wait plus one probe.
 hc_problems=''
 hc_units=0
-re_shell_wait='^timeout ([0-9]+) sh -c '
-re_shell_probe=' sh -c .until timeout ([0-9]+) '
+re_shell_quick='^if test -e /tmp/[.]woow-health-passed [|][|] test -e /tmp/[.]woow-health-waited; then timeout ([0-9]+) '
+re_shell_wait='; else timeout ([0-9]+) sh -c .until timeout ([0-9]+) [^;]*; do sleep 1; done. '
 re_node_wait='[?]0:([0-9]+)[)]'
 re_node_probe='AbortSignal[.]timeout[(]([0-9]+)[)]'
 re_seconds='^([0-9]+)s$'
@@ -55,12 +61,21 @@ for f in "$REPO"/quadlet/*.container "$REPO"/quadlet/optional/*.container "$REPO
     continue
   fi
   hc_probe=''
-  if [[ $cmd =~ $re_shell_wait ]]; then
+  if [[ $cmd =~ $re_shell_quick ]]; then
+    hc_quick=${BASH_REMATCH[1]}
+    if ! [[ $cmd =~ $re_shell_wait ]]; then
+      hc_problems+=" $unit: its wait is not 'else timeout N sh -c' around 'until timeout N <probe>; do sleep 1; done';"
+      continue
+    fi
     hc_wait=${BASH_REMATCH[1]}
-    if [[ $cmd =~ $re_shell_probe ]]; then hc_probe=${BASH_REMATCH[1]}; fi
+    hc_probe=$((BASH_REMATCH[2] > hc_quick ? BASH_REMATCH[2] : hc_quick))
   elif [[ $cmd =~ $re_node_wait ]]; then
     hc_wait=$((BASH_REMATCH[1] / 1000))
     if [[ $cmd =~ $re_node_probe ]]; then hc_probe=$(((BASH_REMATCH[1] + 999) / 1000)); fi
+    if [[ $cmd != *'for(;;)'* || ${cmd#*'for(;;)'} == *existsSync* ]]; then
+      hc_problems+=" $unit: its HealthCmd looks at the markers inside its loop, not once when it starts;"
+      continue
+    fi
   else
     hc_problems+=" $unit: cannot read the wait of its HealthCmd;"
     continue
@@ -74,7 +89,7 @@ for f in "$REPO"/quadlet/*.container "$REPO"/quadlet/optional/*.container "$REPO
   fi
 done
 if [[ -z $hc_problems ]] && ((hc_units == 7)); then
-  echo "ok   health checks of all $hc_units containers: first wait, bounded probes, both markers, within HealthTimeout"
+  echo "ok   health checks of all $hc_units containers: first wait, bounded probes, both markers checked once, within HealthTimeout"
 else
   echo "FAIL health checks ($hc_units container units):${hc_problems:- expected 7 container units}"
   failures=$((failures + 1))
@@ -139,6 +154,39 @@ if [[ -z $journal_problems ]]; then
   echo "ok   the worker and the webhook processor keep the main process's crash journal across their stop"
 else
   echo "FAIL main crash journal:$journal_problems"
+  failures=$((failures + 1))
+fi
+
+# 7. Ubuntu's systemd gives a user manager 5 s in all to stop (a reboot; user@.service.d/
+#    timeout.conf) and stops podman's DNS helper (aardvark-dns) at once. The worker's graceful stop
+#    resolves n8n-valkey again and did not end in time, which held the main process, PostgreSQL and
+#    Valkey (they stop after the worker) until all were killed. While the manager is stopping, the
+#    worker gets 1 s and the task runners none (they stop after their broker and hold no state).
+#    In the worker this comes after the crash-journal note (its clean exit removes the main
+#    process's journal). The main process, PostgreSQL, Valkey and the webhook processor always stop
+#    gracefully.
+re_fast='^ExecStop=-/bin/sh -c .test "[$][$][(]timeout 2 systemctl --user is-system-running 2>/dev/null[)]" = stopping [|][|] exit 0; echo "the user manager is stopping: %N gets ([0-9]+) s"; timeout 10 podman stop --ignore --time ([0-9]+) --cidfile=%t/%N[.]cid >/dev/null 2>&1; exit 0.$'
+fast_problems=''
+for spec in quadlet/queue/n8n-worker.container:1 quadlet/optional/n8n-runners.container:0 quadlet/queue/n8n-worker-runners.container:0; do
+  f=${spec%:*}
+  want=${spec##*:}
+  line=$(grep -E "$re_fast" "$REPO/$f")
+  if ! [[ $line =~ $re_fast ]] || [[ ${BASH_REMATCH[1]} != "$want" || ${BASH_REMATCH[2]} != "$want" ]]; then
+    fast_problems+=" $f lacks the ${want} s stop while the user manager is stopping;"
+  fi
+done
+note_at=$(grep -n '^ExecStop=-/bin/sh -c .rm -f %t/%N[.]crash-journal' "$REPO/quadlet/queue/n8n-worker.container" | cut -d: -f1)
+fast_at=$(grep -nE "$re_fast" "$REPO/quadlet/queue/n8n-worker.container" | cut -d: -f1)
+if [[ -z $note_at || -z $fast_at ]] || ((fast_at < note_at)); then
+  fast_problems+=" quadlet/queue/n8n-worker.container: the early stop must come after the crash-journal note;"
+fi
+for f in quadlet/n8n.container quadlet/n8n-postgres.container quadlet/queue/n8n-valkey.container quadlet/queue/n8n-webhook.container quadlet/queue/n8n-main.fragment; do
+  if grep -q 'is-system-running' "$REPO/$f"; then fast_problems+=" $f must always stop gracefully;"; fi
+done
+if [[ -z $fast_problems ]]; then
+  echo "ok   a stop of the whole user manager gives the worker 1 s and the task runners none; the rest stops gracefully"
+else
+  echo "FAIL stop while the user manager stops:$fast_problems"
   failures=$((failures + 1))
 fi
 
