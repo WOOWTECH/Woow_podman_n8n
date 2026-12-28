@@ -4,7 +4,8 @@
 # manager (linger) of a dedicated test user, the package installed through scripts/install.sh.
 #
 #   podman-behaviour  how podman 4.9.3 treats health checks that run before a service is ready,
-#                     and while a container stops
+#                     and while a container stops; how a container ends when the whole user
+#                     manager stops (as at a reboot)
 #   cold-start        before:  the base commit (the main commit this branch is based on; on main
 #                              the main commit before this one): the evidence before the change
 #                     upgrade: the base commit, then scripts/upgrade.sh to this commit
@@ -60,7 +61,7 @@ jobs:
           shellcheck -x tests/cold-start/*.sh
       - name: Prepare a rootless Podman 4.9.3 runner with a linger test user
         run: bash tests/cold-start/prepare-runner.sh
-      - name: Experiments A-G
+      - name: Experiments A-H
         run: bash tests/cold-start/podman-behaviour.sh
       - name: Keep the results (logs and JSON only)
         if: always()
@@ -77,6 +78,7 @@ jobs:
     timeout-minutes: 150
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         variant: [before, upgrade, fresh]
     env:

@@ -3,6 +3,8 @@
 
   evaluate.py journal < journalctl-json > compact.jsonl
       keep time, identifier, unit and message of each entry (messages cut to 600 characters)
+  evaluate.py syslog < journalctl-json > compact.jsonl
+      the same for the system side of a stop; kernel lines only when they are about OOM or a crash
   evaluate.py report <results dir> <before|upgrade|fresh>
       write results.json and results.md, print the tables; exit 1 when the variant fails
   evaluate.py scrub <results dir> <secrets file>
@@ -15,7 +17,10 @@ Requirements for each cold start of the variants that carry the change (upgrade,
   - the user manager never reported "degraded" and had no failed unit while the stack started
     and during the watch that follows, and it reports "running" at the end
   - every container became healthy and every unit active, and left its first-pass marker
-  - no n8n process logged "Last session crashed"
+  - after a clean stop (podman removed every container of the stack before the start) no n8n
+    process logged "Last session crashed"; after a stop that cut the stack off (containers left
+    for the next start to remove: their processes were killed, the main process did not exit
+    cleanly) the main process logs it exactly once and no other process does
 for n8n-worker.service and n8n-webhook.service, each restarted alone with the stack running:
   - the main process's crash.journal is there before and after the restart
   - no failed health-check unit, no "degraded", no "Last session crashed", healthy again, "running"
@@ -37,11 +42,13 @@ HC_FAILED = re.compile(r"^([0-9a-f]{64})(-startup)?\.service: Failed with result
 UNIT_FAILED = re.compile(r"^(n8n[-a-z]*\.(?:service|target)): Failed with result '([^']+)'")
 STOPPING = re.compile(r'^Stopping (n8n[-a-z]*)\.service\b')
 EVENT = re.compile(r'\bcontainer (died|health_status) ([0-9a-f]{64})\b')
+REMOVED = re.compile(r'\bcontainer remove ([0-9a-f]{64})\b')
+KERNEL_KEEP = re.compile(r'(?i)oom|killed process|segfault|traps:|general protection|core dump|blocked for more than')
 CRASHED = 'Last session crashed'
 UNIT_NAME = re.compile(r'^\S+\.(service|timer|socket|target|scope|slice|mount|path)$')
 
 
-def compact_journal():
+def compact_journal(system=False):
     for raw in sys.stdin:
         try:
             entry = json.loads(raw)
@@ -50,6 +57,8 @@ def compact_journal():
         msg = entry.get('MESSAGE', '')
         if isinstance(msg, list):  # journald hands out non-UTF-8 messages as a byte array
             msg = bytes(b & 0xFF for b in msg if isinstance(b, int)).decode('utf-8', 'replace')
+        if system and entry.get('_TRANSPORT') == 'kernel' and not KERNEL_KEEP.search(str(msg)):
+            continue  # the runner's own kernel messages (devices, network) are not about the stop
         unit = entry.get('USER_UNIT') or entry.get('_SYSTEMD_USER_UNIT') or entry.get('UNIT') or ''
         print(json.dumps({
             't': int(entry.get('__REALTIME_TIMESTAMP', '0')) // 1000,
@@ -160,14 +169,21 @@ def stop_analysis(d, rec, ids):
     and per container the time from its unit's "Stopping" to the container's death, plus the last
     timer-driven check (a health_status event of the "<id>.service" unit) before the stop."""
     t_stop, t_start = rec['t_stop'], rec['t_start']
-    by_name = {}
-    for cid, name in ids.items():
-        by_name.setdefault(name, set()).add(cid)
+    before_stop = {}
+    for line in read_text(d / 'containers-before.txt').splitlines():
+        parts = line.split()
+        if len(parts) == 2 and re.fullmatch(r'[0-9a-f]{64}', parts[0]):
+            before_stop[parts[0]] = parts[1]
+    removed = set()
     failures, windows = [], {c: {} for c in CONTAINERS}
     for e in read_jsonl(d / 'journal.jsonl'):
         t, msg, unit = e.get('t', 0), e.get('msg', ''), e.get('unit', '')
         if t >= t_start:
             break
+        m = REMOVED.search(msg)
+        if m and t >= t_stop:
+            removed.add(m.group(1))
+            continue
         m = HC_FAILED.match(msg)
         if m and t >= t_stop:
             failures.append({'container': ids.get(m.group(1), 'unknown ' + m.group(1)[:12]),
@@ -188,22 +204,49 @@ def stop_analysis(d, rec, ids):
     for w in windows.values():
         if 'stopping' in w and 'died' in w:
             w['seconds'] = round(w['died'] - w['stopping'], 1)
-    return failures, windows
+    # A clean stop ends with podman removing every container (Quadlet's ExecStop/ExecStopPost).
+    # A container still there at the start was cut off: its processes were killed with the unit.
+    left = sorted({name for cid, name in before_stop.items() if cid not in removed})
+    return failures, windows, left
+
+
+def manager_end(d):
+    """How the test user's manager ended in a user-manager stop: its own record (stop.log) and what
+    the system manager, the crash handlers and the kernel logged (system-journal.jsonl)."""
+    props = {}
+    for line in read_text(d / 'stop.log').splitlines():
+        k, _, v = line.partition('=')
+        if k in ('Result', 'ExecMainCode', 'ExecMainStatus') and v:
+            props[k] = v
+    keep = re.compile(r'(?i)main process exited|failed with result|deactivated|killing process|dumped core|'
+                      r'timed out|oom|killed process|segfault|caught|assertion|consumed|stopped user|stopping user')
+    lines = [f"{e.get('id', '')}: {e.get('msg', '')[:300]}" for e in read_jsonl(d / 'system-journal.jsonl')
+             if keep.search(e.get('msg', ''))]
+    return {'manager_record': props, 'system_journal': lines[:40],
+            'crash_reports': read_text(d / 'crash-reports.txt').splitlines()[:40]}
 
 
 def judge_cycle(out, rec, strict):
     d = out / rec['dir']
     ids = id_map(d)
     r = window_common(d, rec['t_start'], rec['t_end'], ids, rec.get('ready'))
-    stop_failures, windows = stop_analysis(d, rec, ids)
+    stop_failures, windows, left = stop_analysis(d, rec, ids)
+    # "Last session crashed" is right only for a main process that did not exit cleanly: its
+    # container was still there at the start (cut off). The worker and the webhook processor have
+    # no crash journal of their own (N8N_DEV_RELOAD=true) and must never log it.
+    expected = {'n8n': 1} if 'n8n' in left else {}
     result = {'cycle': f"{rec['label']}-{rec['n']}", 'kind': rec['kind'], **r,
               'crash_journal_after_stop': rec.get('crash_journal_after_stop'),
+              'stop_clean': not left, 'containers_cut_off_by_the_stop': left,
+              'last_session_crashed_expected': expected,
               'stop_phase_health_check_unit_failures': stop_failures, 'stop_windows': windows}
+    if rec['kind'] == 'user-manager':
+        result['manager_end'] = manager_end(d)
     # the changed units mark a container's first passed check in its /tmp (the base has no marker)
     markers = r['passed_check_marker']
     markers_ok = not strict or (len(markers) == len(CONTAINERS) and all(v == 'yes' for v in markers.values()))
-    result['pass'] = (clean_window(r) and not r['n8n_unit_failures'] and not r['last_session_crashed'] and markers_ok
-                      and (not strict or not stop_failures))
+    result['pass'] = (clean_window(r) and not r['n8n_unit_failures'] and r['last_session_crashed'] == expected
+                      and markers_ok and (not strict or not stop_failures))
     return result
 
 
@@ -254,6 +297,8 @@ def report(out, variant):
             'health_check_unit_failures': sum(len(c['health_check_unit_failures']) for c in cycles),
             'degraded_samples': sum(c['degraded_samples'] for c in cycles),
             'last_session_crashed': sum(sum(c['last_session_crashed'].values()) for c in cycles),
+            'last_session_crashed_after_a_clean_stop': sum(sum(c['last_session_crashed'].values()) for c in cycles if c['stop_clean']),
+            'stops_that_cut_the_stack_off': sum(1 for c in cycles if not c['stop_clean']),
             'stop_phase_health_check_unit_failures': sum(len(c['stop_phase_health_check_unit_failures']) for c in cycles),
         },
     }
@@ -271,15 +316,25 @@ def report(out, variant):
              f"base {str(res['commits'].get('base'))[:12]}", '',
              '| step | rc | s |', '|---|---|---|']
     lines += [f"| {s['step']} | {s['rc']} | {s.get('seconds', '')} |" for s in steps]
-    lines += ['', '| cold start | kind | all healthy (s) | failed health-check units | degraded samples | failed units seen | final state | Last session crashed | stop phase: failed checks | pass |',
-              '|---|---|---|---|---|---|---|---|---|---|']
+    lines += ['', '| cold start | kind | the stop | all healthy (s) | failed health-check units | degraded samples | failed units seen | final state | Last session crashed (expected) | stop phase: failed checks | pass |',
+              '|---|---|---|---|---|---|---|---|---|---|---|']
     for c in cycles:
         worst = max((v for v in c['healthy_after_seconds'].values() if v is not None), default=None)
         hc = ', '.join(f"{f['container']} +{f['seconds_after_start']}s" for f in c['health_check_unit_failures']) or '0'
         crashed = ', '.join(f'{k} x{v}' for k, v in c['last_session_crashed'].items()) or '0'
+        want = ', '.join(f'{k} x{v}' for k, v in c['last_session_crashed_expected'].items()) or '0'
         stop = ', '.join(f"{f['container']} +{f['seconds_after_stop']}s" for f in c['stop_phase_health_check_unit_failures']) or '0'
-        lines.append(f"| {c['cycle']} | {c['kind']} | {worst if c['ready'] else 'NOT READY'} | {hc} | {c['degraded_samples']} | "
-                     f"{' '.join(c['failed_units_seen']) or '-'} | {c['final_manager_state'] or '?'} | {crashed} | {stop} | {'yes' if c['pass'] else 'NO'} |")
+        how = 'clean' if c['stop_clean'] else f"cut off ({len(c['containers_cut_off_by_the_stop'])} of {len(CONTAINERS)} left)"
+        lines.append(f"| {c['cycle']} | {c['kind']} | {how} | {worst if c['ready'] else 'NOT READY'} | {hc} | {c['degraded_samples']} | "
+                     f"{' '.join(c['failed_units_seen']) or '-'} | {c['final_manager_state'] or '?'} | {crashed} ({want}) | {stop} | {'yes' if c['pass'] else 'NO'} |")
+    ends = [c for c in cycles if c.get('manager_end')]
+    if ends:
+        lines += ['', 'User-manager stops: how the manager ended (its record; the system journal).', '']
+        for c in ends:
+            me = c['manager_end']
+            rec = ', '.join(f'{k}={v}' for k, v in me['manager_record'].items()) or 'no record'
+            sysj = ' / '.join(me['system_journal'][:6]) or 'nothing logged'
+            lines.append(f"- {c['cycle']}: {rec}; {sysj}")
     lines += ['', 'Stop phases (seconds after the stop): Stopping -> container died; the last timer check before the stop.', '',
               '| cold start | ' + ' | '.join(CONTAINERS) + ' |', '|---|' + '---|' * len(CONTAINERS)]
     for c in cycles:
@@ -334,8 +389,8 @@ def scrub(out, secrets_file):
 
 
 def main(argv):
-    if len(argv) >= 2 and argv[1] == 'journal':
-        compact_journal()
+    if len(argv) >= 2 and argv[1] in ('journal', 'syslog'):
+        compact_journal(system=argv[1] == 'syslog')
         return 0
     if len(argv) == 4 and argv[1] == 'report':
         return report(Path(argv[2]), argv[3])

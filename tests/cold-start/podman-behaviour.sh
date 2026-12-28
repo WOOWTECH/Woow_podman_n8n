@@ -21,9 +21,14 @@
 #      the units that stops the health-check timer first (copied from n8n-runners.container)
 #   G  the units' pattern when the service needs longer than the first wait: one failed check at
 #      the end of the wait, then single quick probes until the service answers
+#   H  the test user's whole user manager stopped as a reboot stops it (stop_user_manager in
+#      lib.sh, the cold starts' own stop): H0 with no container, H1 with a plain Quadlet container
+#      that needs 2 s to exit after SIGTERM, H2 the same with a health check and the units'
+#      ExecStop= timer line. Does the manager exit in order (code=exited, status=0) after its units
+#      stopped, or are they cut off (the container left for the next start to remove)?
 # The job fails when C, D, F2 or G does not behave as the units need (C: nothing fails; D: the
 # failure is seen and the container turns unhealthy; F2: no failed check while it stops; G: only
-# the first check waits, the later ones are quick, the container turns healthy); A, B, E and F1
+# the first check waits, the later ones are quick, the container turns healthy); A, B, E, F1 and H
 # are recorded as found.
 # shellcheck disable=SC2024 # the logs belong to the runner user; sudo only runs the command
 set -uo pipefail
@@ -192,6 +197,59 @@ sudo journalctl --since "@$((f0 / 1000 - 1))" --no-pager -o json "_UID=$CS_UID" 
 as_user rm -f .config/containers/systemd/hc-f1.container .config/containers/systemd/hc-f2.container
 as_user systemctl --user daemon-reload
 
+# H: the user manager stopped as a reboot does. The container logs "got-TERM" when SIGTERM arrives
+# and "clean-exit" 2 s later; a clean stop also removes it (Quadlet's ExecStop).
+h_unit() { # h_unit <n>: H1 plain, H2 with a health check and the units' ExecStop= timer line
+  {
+    printf '[Unit]\nDescription=user manager stop experiment H%s\n\n[Container]\n' "$1"
+    printf 'Image=localhost/hc-test:1\nContainerName=hc-h%s\nLogDriver=journald\n' "$1"
+    printf 'PodmanArgs=--entrypoint=/bin/sh --stop-timeout=30\n'
+    printf '%s\n' "Exec=-c 'trap \"echo got-TERM; sleep 2; echo clean-exit; exit 0\" TERM; echo started; while :; do sleep 1; done'"
+    if (($1 == 2)); then printf 'HealthCmd=true\nHealthInterval=2s\nHealthRetries=3\n'; fi
+    printf '\n[Service]\nTimeoutStopSec=60\n'
+    if (($1 == 2)); then printf '%s\n' "$stop_line"; fi
+  } >"$OUT/hc-h$1.container"
+  as_user tee ".config/containers/systemd/hc-h$1.container" <"$OUT/hc-h$1.container" >/dev/null
+}
+manager_up() { # wait until the test user's manager answers again
+  local st=''
+  for _ in $(seq 1 60); do
+    st=$(as_user systemctl --user is-system-running 2>/dev/null || true)
+    [[ $st == running || $st == degraded ]] && break
+    sleep 1
+  done
+  echo "${st:-unavailable}"
+}
+for n in 0 1 2; do
+  mkdir -p "$OUT/H$n"
+  if ((n > 0)); then
+    h_unit "$n"
+    as_user systemctl --user daemon-reload
+  fi
+  as_user systemctl --user reset-failed
+  h0=$(now_ms)
+  if ((n > 0)); then
+    as_user systemctl --user start "hc-h$n.service" >"$OUT/H$n/start.log" 2>&1
+    sleep 7
+  fi
+  hs=$(now_ms)
+  echo "$h0 $hs" >"$OUT/H$n/times"
+  stop_user_manager "$hs" >"$OUT/H$n/stop.log" 2>&1
+  sleep 3
+  sudo journalctl --since "@$((h0 / 1000 - 1))" --no-pager -o json "_UID=$CS_UID" \
+    | python3 -I "$HERE/evaluate.py" journal >"$OUT/H$n/journal.jsonl" || true
+  system_side "$hs" "$OUT/H$n"
+  sudo systemctl start "user@$CS_UID.service" >"$OUT/H$n/restart.log" 2>&1
+  manager_up >"$OUT/H$n/manager-after"
+  if ((n > 0)); then
+    # still known to podman after the restart = not removed by the stop (cut off)
+    as_user podman ps -a --filter "name=^hc-h$n\$" --format '{{.Names}} {{.Status}}' >"$OUT/H$n/left.txt" 2>&1
+    as_user podman rm -f -t 0 "hc-h$n" >/dev/null 2>&1
+    as_user rm -f ".config/containers/systemd/hc-h$n.container"
+  fi
+done
+as_user systemctl --user daemon-reload
+
 python3 -I - "$OUT" "$podman_version" <<'EOF'
 import json, re, sys
 from datetime import datetime
@@ -270,6 +328,34 @@ for n in ('F1', 'F2'):
 f['stop_log'] = ' '.join(((out / 'F-stop.log').read_text() if (out / 'F-stop.log').exists() else '').split())
 f['F1_reproduces_the_failure'] = bool(f['F1']['failed_checks_while_stopping'])
 summary['F'] = f
+
+# H: how each user-manager stop ended
+h = {}
+for n in ('0', '1', '2'):
+    hd = out / f'H{n}'
+    if not hd.exists():
+        continue
+    stop_log = (hd / 'stop.log').read_text() if (hd / 'stop.log').exists() else ''
+    props = dict(l.split('=', 1) for l in stop_log.splitlines() if l.split('=', 1)[0] in ('Result', 'ExecMainCode', 'ExecMainStatus'))
+    journal = load(f'H{n}/journal.jsonl')
+    system = load(f'H{n}/system-journal.jsonl')
+    left = (hd / 'left.txt').read_text().strip() if (hd / 'left.txt').exists() else ''
+    lines = [e.get('msg', '') for e in journal]
+    keep = re.compile(r'(?i)main process exited|failed with result|deactivated|killing process|dumped core|timed out|oom|killed process|segfault|consumed')
+    h[f'H{n}'] = {
+        'stop_log': ' | '.join(l for l in stop_log.splitlines() if l and not l.startswith('ExecMain') and not l.startswith('Result')),
+        'manager_record': props,
+        # ExecMainCode 1 = exited (an orderly exit when ExecMainStatus is 0), 2 = killed, 3 = dumped
+        'manager_exited_in_order': props.get('ExecMainCode') == '1' and props.get('ExecMainStatus') == '0',
+        'container_got_term': any('got-TERM' in l for l in lines) if n != '0' else None,
+        'container_clean_exit': any('clean-exit' in l for l in lines) if n != '0' else None,
+        'container_left_for_the_next_start': left if n != '0' else None,
+        'manager_reached_exit': any(l.startswith('Reached target exit.target') or l.startswith('Reached target Exit the Session') for l in lines),
+        'system_journal': [f"{e.get('id', '')}: {e.get('msg', '')[:240]}" for e in system if keep.search(e.get('msg', ''))][:12],
+        'crash_reports': ((hd / 'crash-reports.txt').read_text().splitlines() if (hd / 'crash-reports.txt').exists() else [])[:12],
+        'manager_after_restart': (hd / 'manager-after').read_text().strip() if (hd / 'manager-after').exists() else '',
+    }
+summary['H'] = h
 f_ok = (bool(f['F2']['container']) and f['F2']['checks_before_stop'] > 0 and not f['F2']['failed_checks_while_stopping']
         and not f['F2']['health_check_errors_while_stopping'])
 summary['checks_ok'] = {'C': c_ok, 'D': d_ok, 'F2': f_ok, 'G': g_ok}

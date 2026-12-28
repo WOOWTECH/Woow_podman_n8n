@@ -34,6 +34,9 @@ sudo apt-get update -qq >"$CS_OUT/logs/prepare-apt.log" 2>&1
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --allow-downgrades \
   "podman=$PODMAN_PKG" "netavark=$NETAVARK_PKG" "aardvark-dns=$AARDVARK_PKG" \
   uidmap slirp4netns fuse-overlayfs dbus-user-session iproute2 openssl python3 >>"$CS_OUT/logs/prepare-apt.log" 2>&1
+# systemd-coredump: if a process of the test (a user manager too) crashes, the journal gets its
+# stack trace (diagnosis only; nothing of the stack depends on it)
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq systemd-coredump >>"$CS_OUT/logs/prepare-apt.log" 2>&1 || true
 fact podman_package "$(dpkg-query -W -f='${Version}' podman)"
 fact netavark_package "$(dpkg-query -W -f='${Version}' netavark)"
 fact aardvark_dns_package "$(dpkg-query -W -f='${Version}' aardvark-dns)"
@@ -79,6 +82,12 @@ CS_UID=$uid
 # shellcheck source=tests/cold-start/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 fact linger "$(loginctl show-user "$CS_USER" -p Linger --value)"
+# how the system manager stops the test user's manager (a reboot stops user@<uid>.service the
+# same way), and who handles a crash
+fact user_service_files "$(systemctl cat "user@$uid.service" 2>/dev/null | sed -n 's/^# \(\/.*\)$/\1/p' | paste -sd' ' -)"
+fact user_service_stop "$(systemctl show "user@$uid.service" -p TimeoutStopUSec -p KillMode -p KillSignal -p FinalKillSignal -p SendSIGKILL 2>/dev/null | paste -sd' ' -)"
+fact core_pattern "$(cat /proc/sys/kernel/core_pattern)"
+fact crash_handlers "coredump=$(systemctl is-active systemd-coredump.socket 2>/dev/null || true) apport=$(systemctl is-active apport.service 2>/dev/null || true) oomd=$(systemctl is-active systemd-oomd.service 2>/dev/null || true)"
 # the manager's own environment is what generators and health-check units get
 menv=$(as_user systemctl --user show-environment)
 fact user_manager_runtime_dir "$(sed -n 's/^XDG_RUNTIME_DIR=//p' <<<"$menv")"

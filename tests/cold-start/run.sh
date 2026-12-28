@@ -221,15 +221,7 @@ cycle() { # cycle <label> <n>
     stack_down || echo 'the stack did not stop within 180 s' >>"$dir/stop.log"
     cj=$(crash_journal_state)
   else
-    {
-      sudo systemctl stop "user@$CS_UID.service"
-      sudo systemctl stop "user-runtime-dir@$CS_UID.service"
-      if [[ -e /run/user/$CS_UID ]]; then echo "/run/user/$CS_UID still exists"; else echo "runtime directory removed"; fi
-      # as after a power-off: no process of the user survives (podman's pause process started
-      # by this harness lives outside the user manager)
-      echo "processes of $CS_USER left outside the user manager: $(pgrep -c -u "$CS_USER" || true)"
-      sudo pkill -KILL -u "$CS_USER" || true
-    } >"$dir/stop.log" 2>&1
+    stop_user_manager "$t_stop" >"$dir/stop.log" 2>&1
   fi
   sleep 3
   # what is already failed before the start (judged apart from what fails after it)
@@ -258,6 +250,8 @@ cycle() { # cycle <label> <n>
   # from 65 s before the stop: the last health checks of every container before it
   sudo journalctl --since "@$((t_stop / 1000 - 65))" --no-pager -o json "_UID=$CS_UID" \
     | python3 -I "$HERE/evaluate.py" journal >"$dir/journal.jsonl"
+  # the system side of a user-manager stop: how the manager's own process ended
+  if [[ $kind == user-manager ]]; then system_side "$t_stop" "$dir"; fi
   as_user podman ps -a --no-trunc --filter label=io.woowtech.app=n8n --format '{{.ID}} {{.Names}}' >"$dir/containers.txt" 2>&1
   as_user podman ps -a --filter label=io.woowtech.app=n8n --format '{{.Names}} {{.Status}}' >"$dir/final-ps.txt" 2>&1
   as_user systemctl --user is-system-running >"$dir/final-state.txt" 2>&1
