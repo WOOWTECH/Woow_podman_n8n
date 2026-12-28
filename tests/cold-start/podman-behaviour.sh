@@ -23,13 +23,15 @@
 #      the end of the wait, then single quick probes until the service answers
 #   H  the test user's whole user manager stopped as a reboot stops it (stop_user_manager in
 #      lib.sh, the cold starts' own stop): H0 with no container, H1 with a plain Quadlet container
-#      that needs 2 s to exit after SIGTERM, H2 the same with a health check and the units'
-#      ExecStop= timer line. Does the manager exit in order (code=exited, status=0) after its units
-#      stopped, or are they cut off (the container left for the next start to remove)?
+#      that needs 1 s to exit after SIGTERM, H2 the same with a health check and the units'
+#      ExecStop= timer line, H3 the same line without --job-mode=ignore-dependencies (as first
+#      written). Does the manager exit in order after its units stopped, or are they cut off (the
+#      container left for the next start to remove)?
 # The job fails when C, D, F2 or G does not behave as the units need (C: nothing fails; D: the
 # failure is seen and the container turns unhealthy; F2: no failed check while it stops; G: only
-# the first check waits, the later ones are quick, the container turns healthy); A, B, E, F1 and H
-# are recorded as found.
+# the first check waits, the later ones are quick, the container turns healthy; H2: the manager
+# exits in order and the container gets its SIGTERM and exits cleanly); A, B, E, F1, H0, H1 and
+# H3 are recorded as found.
 # shellcheck disable=SC2024 # the logs belong to the runner user; sudo only runs the command
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -198,16 +200,20 @@ as_user rm -f .config/containers/systemd/hc-f1.container .config/containers/syst
 as_user systemctl --user daemon-reload
 
 # H: the user manager stopped as a reboot does. The container logs "got-TERM" when SIGTERM arrives
-# and "clean-exit" 2 s later; a clean stop also removes it (Quadlet's ExecStop).
-h_unit() { # h_unit <n>: H1 plain, H2 with a health check and the units' ExecStop= timer line
+# and "clean-exit" 1 s later; a clean stop also removes it (Quadlet's ExecStop).
+# H3: the units' line without its --job-mode=ignore-dependencies
+plain_stop_line=${stop_line/ --job-mode=ignore-dependencies/}
+[[ $plain_stop_line != "$stop_line" ]] || { echo 'the ExecStop= timer line has no --job-mode=ignore-dependencies' >&2; exit 1; }
+h_unit() { # h_unit <n>: H1 plain; H2 health check + the units' ExecStop= timer line; H3 that line without --job-mode
   {
     printf '[Unit]\nDescription=user manager stop experiment H%s\n\n[Container]\n' "$1"
     printf 'Image=localhost/hc-test:1\nContainerName=hc-h%s\nLogDriver=journald\n' "$1"
     printf 'PodmanArgs=--entrypoint=/bin/sh --stop-timeout=30\n'
-    printf '%s\n' "Exec=-c 'trap \"echo got-TERM; sleep 2; echo clean-exit; exit 0\" TERM; echo started; while :; do sleep 1; done'"
-    if (($1 == 2)); then printf 'HealthCmd=true\nHealthInterval=2s\nHealthRetries=3\n'; fi
+    printf '%s\n' "Exec=-c 'trap \"echo got-TERM; sleep 1; echo clean-exit; exit 0\" TERM; echo started; while :; do sleep 1; done'"
+    if (($1 >= 2)); then printf 'HealthCmd=true\nHealthInterval=2s\nHealthRetries=3\n'; fi
     printf '\n[Service]\nTimeoutStopSec=60\n'
     if (($1 == 2)); then printf '%s\n' "$stop_line"; fi
+    if (($1 == 3)); then printf '%s\n' "$plain_stop_line"; fi
   } >"$OUT/hc-h$1.container"
   as_user tee ".config/containers/systemd/hc-h$1.container" <"$OUT/hc-h$1.container" >/dev/null
 }
@@ -220,7 +226,7 @@ manager_up() { # wait until the test user's manager answers again
   done
   echo "${st:-unavailable}"
 }
-for n in 0 1 2; do
+for n in 0 1 2 3; do
   mkdir -p "$OUT/H$n"
   if ((n > 0)); then
     h_unit "$n"
@@ -331,7 +337,7 @@ summary['F'] = f
 
 # H: how each user-manager stop ended
 h = {}
-for n in ('0', '1', '2'):
+for n in ('0', '1', '2', '3'):
     hd = out / f'H{n}'
     if not hd.exists():
         continue
@@ -345,8 +351,9 @@ for n in ('0', '1', '2'):
     h[f'H{n}'] = {
         'stop_log': ' | '.join(l for l in stop_log.splitlines() if l and not l.startswith('ExecMain') and not l.startswith('Result')),
         'manager_record': props,
-        # ExecMainCode 1 = exited (an orderly exit when ExecMainStatus is 0), 2 = killed, 3 = dumped
-        'manager_exited_in_order': props.get('ExecMainCode') == '1' and props.get('ExecMainStatus') == '0',
+        # an orderly exit: Result=success, status 0 (ExecMainCode 2 = killed, 3 = dumped)
+        'manager_exited_in_order': props.get('Result') == 'success' and props.get('ExecMainCode') in ('0', '1')
+                                   and props.get('ExecMainStatus') == '0',
         'container_got_term': any('got-TERM' in l for l in lines) if n != '0' else None,
         'container_clean_exit': any('clean-exit' in l for l in lines) if n != '0' else None,
         'container_left_for_the_next_start': left if n != '0' else None,
@@ -358,8 +365,11 @@ for n in ('0', '1', '2'):
 summary['H'] = h
 f_ok = (bool(f['F2']['container']) and f['F2']['checks_before_stop'] > 0 and not f['F2']['failed_checks_while_stopping']
         and not f['F2']['health_check_errors_while_stopping'])
-summary['checks_ok'] = {'C': c_ok, 'D': d_ok, 'F2': f_ok, 'G': g_ok}
-summary['units_pattern_ok'] = c_ok and d_ok and f_ok and g_ok
+h2 = summary['H'].get('H2', {})
+h2_ok = (bool(h2.get('manager_exited_in_order')) and bool(h2.get('container_got_term'))
+         and bool(h2.get('container_clean_exit')) and h2.get('container_left_for_the_next_start') == '')
+summary['checks_ok'] = {'C': c_ok, 'D': d_ok, 'F2': f_ok, 'G': g_ok, 'H2': h2_ok}
+summary['units_pattern_ok'] = c_ok and d_ok and f_ok and g_ok and h2_ok
 (out / 'summary.json').write_text(json.dumps(summary, indent=1) + '\n')
 print(json.dumps(summary, indent=1))
 sys.exit(0 if summary['units_pattern_ok'] else 1)

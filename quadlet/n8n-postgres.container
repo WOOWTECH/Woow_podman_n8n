@@ -32,7 +32,7 @@ PodmanArgs=--stop-timeout=60
 [Service]
 # Stop the container's health-check timer and a running check before podman stops the container
 # (see the comment on this line in n8n.container).
-ExecStop=-/bin/sh -c 'id=$$(cat %t/%N.cid 2>/dev/null) && timeout 10 systemctl --user stop "$$id.timer" "$$id.service" 2>/dev/null; exit 0'
+ExecStop=-/bin/sh -c 'id=$$(cat %t/%N.cid 2>/dev/null) && timeout 10 systemctl --user stop --job-mode=ignore-dependencies "$$id.timer" "$$id.service" 2>/dev/null; exit 0'
 # A container stopped by systemd is stopped with SIGTERM: an entrypoint that does not
 # trap it exits 143 (128+15), which would leave the unit failed after a clean stop.
 SuccessExitStatus=143

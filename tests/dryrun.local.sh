@@ -9,7 +9,8 @@
 #      limit, both markers end the waiting, and HealthTimeout is longer than the wait plus a probe.
 #   4. N8N_DEV_RELOAD=true (no crash journal) is set for the worker and the webhook processor
 #      only, never for the main process.
-#   5. Every container unit stops its health-check timer before podman stops the container.
+#   5. Every container unit stops its health-check timer before podman stops the container,
+#      ignoring the ordering of a user-manager stop.
 #   6. The worker and the webhook processor keep the main process's crash journal across their
 #      own stop; the main process has no such lines.
 
@@ -99,8 +100,11 @@ fi
 
 # 5. A check that starts while podman stops a container fails ("container ... is not running",
 #    exit 125) and leaves a failed transient unit until podman removes the container. Each unit's
-#    own ExecStop= (it runs before the one Quadlet adds) stops the timer and a running check.
-re_stop_timer='^ExecStop=-/bin/sh -c .id=[$][$][(]cat %t/%N[.]cid .*systemctl --user stop "[$][$]id[.]timer" "[$][$]id[.]service"'
+#    own ExecStop= (it runs before the one Quadlet adds) stops the timer and a running check, with
+#    --job-mode=ignore-dependencies: in a stop of the whole user manager (a reboot) the timer's own
+#    stop is ordered after every service, and waiting for it would hold the stop until the manager
+#    is killed.
+re_stop_timer='^ExecStop=-/bin/sh -c .id=[$][$][(]cat %t/%N[.]cid .*systemctl --user stop --job-mode=ignore-dependencies "[$][$]id[.]timer" "[$][$]id[.]service"'
 stop_problems=''
 stop_units=0
 for f in "$REPO"/quadlet/*.container "$REPO"/quadlet/optional/*.container "$REPO"/quadlet/queue/*.container; do

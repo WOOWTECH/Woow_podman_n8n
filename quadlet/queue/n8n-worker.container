@@ -56,7 +56,7 @@ PodmanArgs=--stop-timeout=60
 ExecStartPre=/usr/bin/timeout 300 /bin/sh -c 'until /usr/bin/podman healthcheck run n8n >/dev/null 2>&1; do sleep 2; done'
 # Stop the container's health-check timer and a running check before podman stops the container
 # (see the comment on this line in n8n.container).
-ExecStop=-/bin/sh -c 'id=$$(cat %t/%N.cid 2>/dev/null) && timeout 10 systemctl --user stop "$$id.timer" "$$id.service" 2>/dev/null; exit 0'
+ExecStop=-/bin/sh -c 'id=$$(cat %t/%N.cid 2>/dev/null) && timeout 10 systemctl --user stop --job-mode=ignore-dependencies "$$id.timer" "$$id.service" 2>/dev/null; exit 0'
 # Keep the main process's crash journal (see the comment on these lines in n8n-webhook.container).
 ExecStop=-/bin/sh -c 'rm -f %t/%N.crash-journal; if timeout 10 podman exec n8n-worker sh -c "test -e ~/.n8n/crash.journal" || test -e %t/n8n-webhook.crash-journal; then touch %t/%N.crash-journal; fi; exit 0'
 ExecStopPost=-/bin/sh -c 'test -e %t/%N.crash-journal || exit 0; timeout 10 podman exec n8n sh -c "touch ~/.n8n/crash.journal" 2>/dev/null || { d=$$(timeout 10 podman volume inspect --format "{{.Mountpoint}}" n8n_n8n_data) && { timeout 10 podman unshare test -e "$$d/crash.journal" || { timeout 10 podman unshare touch "$$d/crash.journal" && timeout 10 podman unshare chown --reference="$$d/config" "$$d/crash.journal"; } || timeout 10 podman unshare rm -f "$$d/crash.journal"; }; }; rm -f %t/%N.crash-journal; exit 0'
