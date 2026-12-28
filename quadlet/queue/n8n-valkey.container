@@ -13,9 +13,10 @@ Secret=n8n-valkey-password,type=mount,target=n8n-valkey-password
 Exec=/bin/sh /usr/local/bin/start-valkey.sh start
 Label=io.woowtech.app=n8n
 LogDriver=journald
-# The first check waits up to 60 s for Valkey (an AOF load answers LOADING), until it has passed
-# once (see the health check comment in n8n.container); later checks are one ping.
-HealthCmd=timeout 60 sh -c 'until /bin/sh /usr/local/bin/start-valkey.sh health; do test -e /tmp/.woow-health-passed && exit 1; sleep 1; done; touch /tmp/.woow-health-passed 2>/dev/null; exit 0'
+# The first check of a container waits up to 60 s for Valkey (an AOF load answers LOADING); every
+# ping has its own 5 s limit (valkey-cli itself has none); after the first pass, or when the first
+# 60 s ended without one, a check is a single ping (see the health check comment in n8n.container).
+HealthCmd=timeout 60 sh -c 'until timeout 5 /bin/sh /usr/local/bin/start-valkey.sh health; do test -e /tmp/.woow-health-passed && exit 1; test -e /tmp/.woow-health-waited && exit 1; sleep 1; done; touch /tmp/.woow-health-passed 2>/dev/null; exit 0' || { test -e /tmp/.woow-health-passed || touch /tmp/.woow-health-waited 2>/dev/null; exit 1; }
 HealthInterval=10s
 HealthTimeout=70s
 HealthRetries=5
@@ -23,6 +24,9 @@ HealthStartPeriod=60s
 PodmanArgs=--stop-timeout=60
 
 [Service]
+# Stop the container's health-check timer and a running check before podman stops the container
+# (see the comment on this line in n8n.container).
+ExecStop=-/bin/sh -c 'id=$$(cat %t/%N.cid 2>/dev/null) && timeout 10 systemctl --user stop "$$id.timer" "$$id.service" 2>/dev/null; exit 0'
 SuccessExitStatus=143
 Restart=always
 RestartSec=10

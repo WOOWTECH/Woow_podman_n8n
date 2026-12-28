@@ -5,10 +5,13 @@
 #   1. n8nio/n8n and n8nio/runners carry the same version (an upstream requirement).
 #   2. The toypark1234 fixture also renders with the optional runner sidecar, which is
 #      what that host installs (N8N_RUNNERS_MODE=external).
-#   3. Every container's health check waits for readiness until it has passed once, and its
-#      HealthTimeout is longer than that wait.
+#   3. Every container's first health check waits for readiness, every probe has its own short
+#      limit, both markers end the waiting, and HealthTimeout is longer than the wait plus a probe.
 #   4. N8N_DEV_RELOAD=true (no crash journal) is set for the worker and the webhook processor
 #      only, never for the main process.
+#   5. Every container unit stops its health-check timer before podman stops the container.
+#   6. The worker and the webhook processor keep the main process's crash journal across their
+#      own stop; the main process has no such lines.
 
 v_n8n=$(sed -n 's#^Image=docker.io/n8nio/n8n:##p' "$REPO/quadlet/n8n.container")
 v_run=$(sed -n 's#^Image=docker.io/n8nio/runners:##p' "$REPO/quadlet/optional/n8n-runners.container")
@@ -26,14 +29,19 @@ run_variant fixture-toypark1234+optional "$REPO/tests/fixtures/toypark1234.env" 
 
 # 3. Podman 4.9.3 runs the first health check the moment a container starts, and every failing
 #    run, also inside HealthStartPeriod, fails the check's transient systemd unit (the user manager
-#    reports "degraded" until the next run). So each check waits for readiness until the container
-#    has passed once (marker /tmp/.woow-health-passed). The wait is the "timeout N" of a shell
-#    check or the "?0:<ms>" of a node check; podman 4.9.3 counts a check that took longer than
-#    HealthTimeout as failed, so HealthTimeout must be longer than the wait.
+#    reports "degraded" until the next run). So a container's first check waits for readiness; the
+#    markers /tmp/.woow-health-passed (first pass) and /tmp/.woow-health-waited (the first wait
+#    ended without a pass) make every later check a single probe. The wait is the "timeout N" of a
+#    shell check or the "?0:<ms>" of a node check; every probe has its own limit ("until timeout N"
+#    of a shell check, AbortSignal.timeout(<ms>) of a node check). Podman 4.9.3 counts a check that
+#    took longer than HealthTimeout as failed, so HealthTimeout must be longer than the wait plus
+#    one probe.
 hc_problems=''
 hc_units=0
 re_shell_wait='^timeout ([0-9]+) sh -c '
+re_shell_probe=' sh -c .until timeout ([0-9]+) '
 re_node_wait='[?]0:([0-9]+)[)]'
+re_node_probe='AbortSignal[.]timeout[(]([0-9]+)[)]'
 re_seconds='^([0-9]+)s$'
 for f in "$REPO"/quadlet/*.container "$REPO"/quadlet/optional/*.container "$REPO"/quadlet/queue/*.container; do
   [[ -f $f ]] || continue
@@ -41,24 +49,31 @@ for f in "$REPO"/quadlet/*.container "$REPO"/quadlet/optional/*.container "$REPO
   unit=${f#"$REPO"/}
   cmd=$(sed -n 's/^HealthCmd=//p' "$f")
   hc_timeout=$(sed -n 's/^HealthTimeout=//p' "$f")
-  if [[ $cmd != *'/tmp/.woow-health-passed'* ]]; then
-    hc_problems+=" $unit: HealthCmd does not wait for its first pass;"
+  if [[ $cmd != *'/tmp/.woow-health-passed'* || $cmd != *'/tmp/.woow-health-waited'* ]]; then
+    hc_problems+=" $unit: HealthCmd does not use both markers (first pass, first wait over);"
     continue
   fi
+  hc_probe=''
   if [[ $cmd =~ $re_shell_wait ]]; then
     hc_wait=${BASH_REMATCH[1]}
+    if [[ $cmd =~ $re_shell_probe ]]; then hc_probe=${BASH_REMATCH[1]}; fi
   elif [[ $cmd =~ $re_node_wait ]]; then
     hc_wait=$((BASH_REMATCH[1] / 1000))
+    if [[ $cmd =~ $re_node_probe ]]; then hc_probe=$(((BASH_REMATCH[1] + 999) / 1000)); fi
   else
     hc_problems+=" $unit: cannot read the wait of its HealthCmd;"
     continue
   fi
-  if ! [[ $hc_timeout =~ $re_seconds ]] || ((BASH_REMATCH[1] <= hc_wait)); then
-    hc_problems+=" $unit: HealthTimeout=${hc_timeout:-unset} is not longer than the ${hc_wait}s wait;"
+  if [[ -z $hc_probe ]] || ((hc_probe > 10)); then
+    hc_problems+=" $unit: a probe of its HealthCmd has no limit of its own of at most 10 s;"
+    continue
+  fi
+  if ! [[ $hc_timeout =~ $re_seconds ]] || ((BASH_REMATCH[1] <= hc_wait + hc_probe)); then
+    hc_problems+=" $unit: HealthTimeout=${hc_timeout:-unset} is not longer than the ${hc_wait}s wait plus a ${hc_probe}s probe;"
   fi
 done
 if [[ -z $hc_problems ]] && ((hc_units == 7)); then
-  echo "ok   health checks of all $hc_units containers wait for their first pass within HealthTimeout"
+  echo "ok   health checks of all $hc_units containers: first wait, bounded probes, both markers, within HealthTimeout"
 else
   echo "FAIL health checks ($hc_units container units):${hc_problems:- expected 7 container units}"
   failures=$((failures + 1))
@@ -79,6 +94,47 @@ if [[ -z $dev_reload_problems ]]; then
   echo "ok   N8N_DEV_RELOAD=true only for the worker and the webhook processor"
 else
   echo "FAIL N8N_DEV_RELOAD:$dev_reload_problems"
+  failures=$((failures + 1))
+fi
+
+# 5. A check that starts while podman stops a container fails ("container ... is not running",
+#    exit 125) and leaves a failed transient unit until podman removes the container. Each unit's
+#    own ExecStop= (it runs before the one Quadlet adds) stops the timer and a running check.
+re_stop_timer='^ExecStop=-/bin/sh -c .id=[$][$][(]cat %t/%N[.]cid .*systemctl --user stop "[$][$]id[.]timer" "[$][$]id[.]service"'
+stop_problems=''
+stop_units=0
+for f in "$REPO"/quadlet/*.container "$REPO"/quadlet/optional/*.container "$REPO"/quadlet/queue/*.container; do
+  [[ -f $f ]] || continue
+  stop_units=$((stop_units + 1))
+  grep -Eq "$re_stop_timer" "$f" || stop_problems+=" ${f#"$REPO"/} lacks it;"
+done
+if [[ -z $stop_problems ]] && ((stop_units == 7)); then
+  echo "ok   all $stop_units container units stop their health-check timer before the container stops"
+else
+  echo "FAIL health-check timer at stop ($stop_units container units):${stop_problems:- expected 7 container units}"
+  failures=$((failures + 1))
+fi
+
+# 6. n8n's clean exit removes crash.journal even with N8N_DEV_RELOAD=true; in the worker and the
+#    webhook processor that file is the main process's journal (shared n8n user folder). Their
+#    ExecStop= notes whether it exists (or whether the other one, stopping at the same time, noted
+#    it), their ExecStopPost= puts it back and removes the note last.
+journal_problems=''
+for c in n8n-worker n8n-webhook; do
+  f=quadlet/queue/$c.container
+  if [[ $c == n8n-worker ]]; then other=n8n-webhook; else other=n8n-worker; fi
+  grep -Eq "^ExecStop=-/bin/sh -c .rm -f %t/%N[.]crash-journal; if timeout 10 podman exec $c sh -c \"test -e ~/[.]n8n/crash[.]journal\" [|][|] test -e %t/${other}[.]crash-journal; then touch %t/%N[.]crash-journal; fi; exit 0.$" "$REPO/$f" \
+    || journal_problems+=" $f does not note the journal before its stop;"
+  grep -Eq '^ExecStopPost=-/bin/sh -c .test -e %t/%N[.]crash-journal [|][|] exit 0; timeout 10 podman exec n8n sh -c "touch ~/[.]n8n/crash[.]journal".* rm -f %t/%N[.]crash-journal; exit 0.$' "$REPO/$f" \
+    || journal_problems+=" $f does not put the journal back after its stop;"
+done
+for f in quadlet/n8n.container quadlet/queue/n8n-main.fragment; do
+  if grep -q 'crash-journal' "$REPO/$f"; then journal_problems+=" $f must not handle the journal;"; fi
+done
+if [[ -z $journal_problems ]]; then
+  echo "ok   the worker and the webhook processor keep the main process's crash journal across their stop"
+else
+  echo "FAIL main crash journal:$journal_problems"
   failures=$((failures + 1))
 fi
 

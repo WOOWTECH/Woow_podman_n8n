@@ -8,9 +8,9 @@
 #
 #   tests/cold-start/run.sh <before|upgrade|fresh>      (results: CS_OUT, default $RUNNER_TEMP/cs-out)
 #
-#   before   install the main commit this branch is based on, then the cold starts (the evidence
-#            before the change)
-#   upgrade  install that main commit, upgrade to this commit with scripts/upgrade.sh (the path of
+#   before   install the base commit (the main commit this branch is based on; on main itself the
+#            previous main commit), then the cold starts (the evidence before the change)
+#   upgrade  install the base commit, upgrade to this commit with scripts/upgrade.sh (the path of
 #            an installed host), then the cold starts
 #   fresh    install this commit on the clean runner, then the cold starts
 #
@@ -18,8 +18,12 @@
 # Even ones: stop the test user's whole user manager, remove its runtime directory as a reboot
 # does, and start the manager again (linger: default.target starts the stack). After each start:
 # wait until every container is healthy, watch CS_OBSERVE (default 60) more seconds, then save the
-# test user's journal, a once-a-second record of the user manager state and failed units, and the
-# container IDs. evaluate.py judges them.
+# test user's journal (from 65 s before the stop: the last health checks before it), a
+# once-a-second record of the user manager state and failed units, and the container IDs.
+# Then, with the stack running: n8n-worker.service restarted alone, n8n-webhook.service restarted
+# alone (is the main process's crash.journal still there?), and a crash of the main process
+# (podman kill -s KILL: no clean exit; does its next start report "Last session crashed"?).
+# evaluate.py judges them.
 #
 # Images: the public images of release lock 2026.12.27-rc1, pulled by digest, checked against the
 # locked image IDs and tagged with the package's pins (install.sh then pulls nothing). Passwords:
@@ -47,6 +51,7 @@ mkdir -p "$LOGS" "$CS_OUT/cycles"
 install -d -m 0700 "$PRIVATE"
 : >"$STEPS"
 : >"$CYCLE_INDEX"
+: >"$CS_OUT/restarts.jsonl"
 failed=0
 
 UNITS=(n8n-postgres.service n8n-valkey.service n8n.service n8n-runners.service n8n-worker-runners.service n8n-worker.service n8n-webhook.service)
@@ -82,7 +87,12 @@ HEAD_SHA=$(git -C "$ROOT" rev-parse HEAD)
 MAIN_HEAD=$(git -C "$ROOT" rev-parse refs/remotes/origin/main 2>/dev/null || true)
 [[ -n $MAIN_HEAD ]] || { echo 'origin/main is missing (checkout with fetch-depth: 0)' >&2; exit 1; }
 BASE_SHA=$(git -C "$ROOT" merge-base HEAD refs/remotes/origin/main)
-say "variant $variant: this commit ${HEAD_SHA:0:12}, main ${MAIN_HEAD:0:12}, merge base ${BASE_SHA:0:12}"
+if [[ $BASE_SHA == "$HEAD_SHA" ]]; then
+  # this commit is on main (a push to main, or a manual run there): compare with the main commit
+  # before it (the first parent of a merge)
+  BASE_SHA=$(git -C "$ROOT" rev-parse HEAD^1)
+fi
+say "variant $variant: this commit ${HEAD_SHA:0:12}, main ${MAIN_HEAD:0:12}, base ${BASE_SHA:0:12}"
 
 # stage <commit> <label>: the commit's tree as the test user's package checkout ~/pkg-<label>
 stage() {
@@ -245,7 +255,8 @@ cycle() { # cycle <label> <n>
   touch "$dir/stop-sampler"
   wait "$sampler_pid"
   sleep 2 # let journald write the last lines
-  sudo journalctl --since "@$((t_stop / 1000 - 1))" --no-pager -o json "_UID=$CS_UID" \
+  # from 65 s before the stop: the last health checks of every container before it
+  sudo journalctl --since "@$((t_stop / 1000 - 65))" --no-pager -o json "_UID=$CS_UID" \
     | python3 -I "$HERE/evaluate.py" journal >"$dir/journal.jsonl"
   as_user podman ps -a --no-trunc --filter label=io.woowtech.app=n8n --format '{{.ID}} {{.Names}}' >"$dir/containers.txt" 2>&1
   as_user podman ps -a --filter label=io.woowtech.app=n8n --format '{{.Names}} {{.Status}}' >"$dir/final-ps.txt" 2>&1
@@ -259,6 +270,89 @@ cycle() { # cycle <label> <n>
 cycles() { # cycles <label>
   local n
   for n in $(seq 1 "$CYCLES"); do cycle "$1" "$n"; done
+}
+
+# ---- with the stack running: one unit restarted alone, a crash of the main process -------------
+container_id() { as_user podman container inspect --format '{{.Id}}' "$1" 2>/dev/null || true; }
+
+# window_begin <dir>: what the user manager reports before a test window, then the sampler
+# (its PID in SAMPLER_PID); window_end <dir> <t_start> <observe s>: watch, stop the sampler, save
+# the journal from 1 s before t_start, the container IDs and the final state (T_END)
+window_begin() {
+  as_user podman ps -a --no-trunc --filter label=io.woowtech.app=n8n --format '{{.ID}} {{.Names}}' >"$1/containers-before.txt" 2>&1
+  as_user systemctl --user is-system-running >"$1/prestart-state.txt" 2>&1
+  as_user systemctl --user list-units --state=failed --plain --no-legend --all >"$1/prestart-failed.txt" 2>&1
+  rm -f "$1/stop-sampler"
+  sampler "$1/samples.jsonl" "$1/stop-sampler" &
+  SAMPLER_PID=$!
+}
+window_end() {
+  as_user podman ps -a --no-trunc --filter label=io.woowtech.app=n8n --format '{{.ID}} {{.Names}}' >"$1/containers-ready.txt" 2>&1
+  markers >"$1/markers.txt" 2>&1
+  sleep "$3"
+  T_END=$(now_ms)
+  touch "$1/stop-sampler"
+  wait "$SAMPLER_PID"
+  sleep 2 # let journald write the last lines
+  sudo journalctl --since "@$(($2 / 1000 - 1))" --no-pager -o json "_UID=$CS_UID" \
+    | python3 -I "$HERE/evaluate.py" journal >"$1/journal.jsonl"
+  as_user podman ps -a --no-trunc --filter label=io.woowtech.app=n8n --format '{{.ID}} {{.Names}}' >"$1/containers.txt" 2>&1
+  as_user systemctl --user is-system-running >"$1/final-state.txt" 2>&1
+  as_user systemctl --user list-units --state=failed --plain --no-legend --all >"$1/final-failed.txt" 2>&1
+}
+
+restart_alone() { # restart_alone <unit>: restart one unit while the rest of the stack runs
+  local unit=$1 dir t_start before after ready=yes
+  dir=$CS_OUT/restarts/${unit%.service}
+  mkdir -p "$dir"
+  before=$(crash_journal_state)
+  window_begin "$dir"
+  t_start=$(now_ms)
+  say "restart $unit alone (main crash journal before: $before)"
+  as_user systemctl --user restart "$unit" >"$dir/restart.log" 2>&1
+  wait_ready "$dir/ready.json" || ready=no
+  after=$(crash_journal_state)
+  say "restart $unit: ready=$ready, main crash journal after: $after; watching 20 s"
+  window_end "$dir" "$t_start" 20
+  python3 -I -c 'import json, sys; print(json.dumps({"unit": sys.argv[1], "dir": sys.argv[2], "t_start": int(sys.argv[3]), "t_end": int(sys.argv[4]), "ready": sys.argv[5] == "yes", "crash_journal_before": sys.argv[6], "crash_journal_after": sys.argv[7]}))' \
+    "$unit" "${dir#"$CS_OUT"/}" "$t_start" "$T_END" "$ready" "$before" "$after" >>"$CS_OUT/restarts.jsonl"
+  [[ $ready == yes ]]
+}
+
+main_crash() { # main_crash: the main process dies without a clean exit (podman kill -s KILL)
+  local dir=$CS_OUT/main-crash t_start before after ready=yes old new w_old h_old
+  mkdir -p "$dir"
+  before=$(crash_journal_state)
+  old=$(container_id n8n)
+  w_old=$(container_id n8n-worker)
+  h_old=$(container_id n8n-webhook)
+  window_begin "$dir"
+  t_start=$(now_ms)
+  say "crash of the main process (crash journal before: $before)"
+  as_user podman kill --signal KILL n8n >"$dir/kill.log" 2>&1
+  # n8n.service restarts it after RestartSec=10: wait for the new container, then for the stack
+  new=''
+  for _ in $(seq 1 120); do
+    new=$(container_id n8n)
+    [[ -n $new && $new != "$old" ]] && break
+    sleep 1
+  done
+  wait_ready "$dir/ready.json" || ready=no
+  after=$(crash_journal_state)
+  say "crash of the main process: ready=$ready, crash journal after: $after; watching 20 s"
+  window_end "$dir" "$t_start" 20
+  python3 -I -c 'import json, sys; a = sys.argv; print(json.dumps({"dir": a[1], "t_start": int(a[2]), "t_end": int(a[3]), "ready": a[4] == "yes", "crash_journal_before": a[5], "crash_journal_after": a[6], "main_restarted": bool(a[8]) and a[7] != a[8], "worker_restarted": a[9] != a[10], "webhook_restarted": a[11] != a[12]}))' \
+    "${dir#"$CS_OUT"/}" "$t_start" "$T_END" "$ready" "$before" "$after" "$old" "$new" \
+    "$w_old" "$(container_id n8n-worker)" "$h_old" "$(container_id n8n-webhook)" >"$CS_OUT/main-crash.json"
+  [[ $ready == yes ]]
+}
+
+# after_cycles <label>: the restarts and the crash, then the package's own smoke test
+after_cycles() {
+  step "restart-worker" restart_alone n8n-worker.service
+  step "restart-webhook" restart_alone n8n-webhook.service
+  step "main-crash" main_crash
+  step "smoke-$1" as_user "$UHOME/pkg-$1/tests/smoke.sh" --timeout 300
 }
 
 dev_reload_readers() { # every place in the pinned n8n image that reads N8N_DEV_RELOAD
@@ -337,7 +431,7 @@ case $variant in
     if ((!failed)); then
       step units-main record_units
       cycles main
-      step smoke-main as_user "$UHOME/pkg-main/tests/smoke.sh" --timeout 300
+      after_cycles main
     fi
     ;;
   upgrade)
@@ -349,7 +443,7 @@ case $variant in
     if ((!failed)) && step upgrade-fix as_user "$UHOME/pkg-fix/scripts/upgrade.sh" --yes; then
       step units-fix record_units
       cycles fix
-      step smoke-fix as_user "$UHOME/pkg-fix/tests/smoke.sh" --timeout 300
+      after_cycles fix
     fi
     ;;
   fresh)
@@ -361,7 +455,7 @@ case $variant in
     if ((!failed)); then
       step units-fix record_units
       cycles fix
-      step smoke-fix as_user "$UHOME/pkg-fix/tests/smoke.sh" --timeout 300
+      after_cycles fix
     fi
     ;;
 esac

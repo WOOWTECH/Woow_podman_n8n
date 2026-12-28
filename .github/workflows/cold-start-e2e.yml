@@ -3,12 +3,18 @@
 # Ubuntu 24.04 runners: the Ubuntu podman 4.9.3 package, Quadlet units under the systemd --user
 # manager (linger) of a dedicated test user, the package installed through scripts/install.sh.
 #
-#   podman-behaviour  how podman 4.9.3 treats health checks that run before a service is ready
-#   cold-start        before:  the main commit this branch is based on (evidence)
-#                     upgrade: that main commit, then scripts/upgrade.sh to this commit
+#   podman-behaviour  how podman 4.9.3 treats health checks that run before a service is ready,
+#                     and while a container stops
+#   cold-start        before:  the base commit (the main commit this branch is based on; on main
+#                              the main commit before this one): the evidence before the change
+#                     upgrade: the base commit, then scripts/upgrade.sh to this commit
 #                     fresh:   this commit on a clean runner
 #                     each: 5 cold starts (n8n.target stop/start, and full user-manager restarts
-#                     with a fresh runtime directory), then tests/smoke.sh
+#                     with a fresh runtime directory), n8n-worker and n8n-webhook each restarted
+#                     alone, a crash of the main process, then tests/smoke.sh
+#
+# A regression test: it runs on every push to main that touches the units, their health checks,
+# this workflow or its harness, and by hand (workflow_dispatch).
 #
 # Public sources only: this repository, the public images of release lock 2026.12.27-rc1 pulled
 # by digest. Passwords are generated in the job and masked; the results hold logs and JSON only
@@ -17,7 +23,14 @@ name: cold-start-e2e
 
 on:
   push:
-    branches: [fix/health-start-period-20261228]
+    # fix/health-start-period-20261228: the pull request's own branch, until it is merged
+    branches: [main, fix/health-start-period-20261228]
+    paths:
+      - 'quadlet/**'
+      - 'systemd/**'
+      - 'config/start-valkey.sh'
+      - 'tests/cold-start/**'
+      - '.github/workflows/cold-start-e2e.yml'
   workflow_dispatch:
 
 permissions:
@@ -47,7 +60,7 @@ jobs:
           shellcheck -x tests/cold-start/*.sh
       - name: Prepare a rootless Podman 4.9.3 runner with a linger test user
         run: bash tests/cold-start/prepare-runner.sh
-      - name: Experiments A-E
+      - name: Experiments A-G
         run: bash tests/cold-start/podman-behaviour.sh
       - name: Keep the results (logs and JSON only)
         if: always()

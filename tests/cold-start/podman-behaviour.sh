@@ -12,11 +12,19 @@
 # podman's transient health-check units, the user manager state and the health status.
 #   A  failing checks inside --health-start-period
 #   B  a --health-startup-cmd that fails until the service is ready
-#   C  the units' pattern: the first check waits until the service answers
+#   C  the units' pattern (the HealthCmd of quadlet/queue/n8n-valkey.container, with a shorter
+#      wait and a file as the probe): the first check waits until the service answers
 #   D  after C's first pass, the service breaks: the check must fail at once and turn unhealthy
 #   E  a check that passes but takes longer than --health-timeout
-# The job fails only when C or D does not behave as the units need (C: nothing fails; D: the
-# failure is seen and the container turns unhealthy); A, B and E are recorded as found.
+#   F  two Quadlet units of the test user whose container takes 8 s to stop after SIGTERM, like
+#      the task runners after their broker went away: F1 without, F2 with the ExecStop= line of
+#      the units that stops the health-check timer first (copied from n8n-runners.container)
+#   G  the units' pattern when the service needs longer than the first wait: one failed check at
+#      the end of the wait, then single quick probes until the service answers
+# The job fails when C, D, F2 or G does not behave as the units need (C: nothing fails; D: the
+# failure is seen and the container turns unhealthy; F2: no failed check while it stops; G: only
+# the first check waits, the later ones are quick, the container turns healthy); A, B, E and F1
+# are recorded as found.
 # shellcheck disable=SC2024 # the logs belong to the runner user; sudo only runs the command
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -100,9 +108,24 @@ experiment B 25 --health-cmd true --health-interval 5s --health-startup-cmd 'tes
 journal_of B
 as_user podman rm -f -t 0 hc-B >/dev/null
 
+# units_hc <wait s>: the HealthCmd of the Valkey unit with another wait and "test -e /tmp/ready" as
+# its probe (the experiments run that very code, not a copy of it)
+UNIT_HC=$(sed -n 's/^HealthCmd=//p' "$HERE/../../quadlet/queue/n8n-valkey.container")
+units_hc() {
+  local hc=${UNIT_HC/#timeout 60 sh -c /timeout $1 sh -c }
+  hc=${hc//timeout 5 \/bin\/sh \/usr\/local\/bin\/start-valkey.sh health/timeout 5 test -e /tmp/ready}
+  [[ $hc == "timeout $1 sh -c "* && $hc == *'until timeout 5 test -e /tmp/ready;'* && $hc != *start-valkey* ]] \
+    || { echo "cannot adapt the Valkey unit's HealthCmd: $UNIT_HC" >&2; return 1; }
+  printf '%s' "$hc"
+}
+HC_C=$(units_hc 30) || exit 1
+HC_G=$(units_hc 6) || exit 1
+printf '%s\n' "$HC_C" >"$OUT/C.health-cmd"
+printf '%s\n' "$HC_G" >"$OUT/G.health-cmd"
+
 # C: the units' pattern. The first check waits up to 30 s until the service is ready (after 10 s);
 # after the first pass the marker makes every check a single probe.
-experiment C 25 --health-cmd "timeout 30 sh -c 'until test -e /tmp/ready; do test -e /tmp/.woow-health-passed && exit 1; sleep 1; done; touch /tmp/.woow-health-passed 2>/dev/null; exit 0'" \
+experiment C 25 --health-cmd "$HC_C" \
   --health-interval 5s --health-timeout 40s --health-retries 3 --health-start-period 10s \
   -- 'sleep 10; touch /tmp/ready; exec sleep 600'
 journal_of C
@@ -121,8 +144,57 @@ experiment E 12 --health-cmd 'sleep 3' --health-interval 5s --health-timeout 1s 
 journal_of E
 as_user podman rm -f -t 0 hc-E >/dev/null
 
+# G: the service is ready after 15 s, the first check waits only 6 s. Podman keeps the last five
+# results: save them after the second check and at the end.
+experiment G 12 --health-cmd "$HC_G" --health-interval 4s --health-timeout 70s --health-retries 3 --health-start-period 60s \
+  -- 'sleep 15; touch /tmp/ready; exec sleep 600'
+as_user podman inspect --format '{{json .State.Health.Log}}' hc-G >"$OUT/G.log-1.json" 2>&1
+watch hc-G "$(<"$OUT/G.cid")" 14 "$OUT/G.jsonl"
+as_user podman inspect --format '{{json .State.Health.Log}}' hc-G >"$OUT/G.log-2.json" 2>&1
+for m in passed waited; do
+  if as_user podman exec hc-G test -e "/tmp/.woow-health-$m"; then echo "$m yes"; else echo "$m no"; fi
+done >"$OUT/G.markers" 2>&1
+journal_of G
+as_user podman rm -f -t 0 hc-G >/dev/null
+
+# F: Quadlet units of the test user. The container answers SIGTERM only after 8 s (the task
+# runners need about 4.5 s after their broker went away); checks every 2 s.
+stop_line=$(grep -m1 '^ExecStop=-/bin/sh -c .id=' "$HERE/../../quadlet/optional/n8n-runners.container") \
+  || { echo 'no health-check ExecStop= line in n8n-runners.container' >&2; exit 1; }
+as_user podman tag "$ID" localhost/hc-test:1
+as_user mkdir -p .config/containers/systemd
+for n in 1 2; do
+  {
+    printf '[Unit]\nDescription=health-check stop experiment F%s\n\n[Container]\n' "$n"
+    printf 'Image=localhost/hc-test:1\nContainerName=hc-f%s\n' "$n"
+    printf 'PodmanArgs=--entrypoint=/bin/sh --stop-timeout=30\n'
+    printf '%s\n' "Exec=-c 'trap \"sleep 8; exit 0\" TERM; while :; do sleep 1; done'"
+    printf 'HealthCmd=true\nHealthInterval=2s\nHealthRetries=3\n\n[Service]\nTimeoutStopSec=60\n'
+    if ((n == 2)); then printf '%s\n' "$stop_line"; fi
+  } >"$OUT/hc-f$n.container"
+  as_user tee ".config/containers/systemd/hc-f$n.container" <"$OUT/hc-f$n.container" >/dev/null
+done
+as_user systemctl --user reset-failed
+as_user systemctl --user daemon-reload
+f0=$(now_ms)
+echo "$f0" >"$OUT/F.t0"
+as_user systemctl --user start hc-f1.service hc-f2.service >"$OUT/F-start.log" 2>&1
+sleep 7 # a few passed checks
+as_user cat "/run/user/$CS_UID/hc-f1.cid" >"$OUT/F1.cid"
+as_user cat "/run/user/$CS_UID/hc-f2.cid" >"$OUT/F2.cid"
+fs=$(now_ms)
+echo "$fs" >"$OUT/F.t_stop"
+as_user systemctl --user stop hc-f1.service hc-f2.service >"$OUT/F-stop.log" 2>&1
+echo "stop took $((($(now_ms) - fs) / 1000)) s" >>"$OUT/F-stop.log"
+sleep 3
+sudo journalctl --since "@$((f0 / 1000 - 1))" --no-pager -o json "_UID=$CS_UID" \
+  | python3 -I "$HERE/evaluate.py" journal >"$OUT/F-journal.jsonl" || true
+as_user rm -f .config/containers/systemd/hc-f1.container .config/containers/systemd/hc-f2.container
+as_user systemctl --user daemon-reload
+
 python3 -I - "$OUT" "$podman_version" <<'EOF'
 import json, re, sys
+from datetime import datetime
 from pathlib import Path
 out, version = Path(sys.argv[1]), sys.argv[2]
 failed_re = re.compile(r"^[0-9a-f]{64}(-startup)?\.service: Failed with result")
@@ -132,7 +204,7 @@ def load(name):
     return [json.loads(l) for l in p.read_text().splitlines() if l.strip()] if p.exists() else []
 
 summary = {'podman': version}
-for x in 'ABCDE':
+for x in 'ABCDEG':
     rows, journal = load(f'{x}.jsonl'), load(f'{x}-journal.jsonl')
     fails = [e['msg'][:12] + ('-startup' if '-startup.service' in e['msg'] else '') + f" at +{(e['t'] - int((out / f'{x}.t0').read_text())) / 1000:.1f}s"
              for e in journal if failed_re.match(e.get('msg', ''))]
@@ -148,8 +220,60 @@ for x in 'ABCDE':
 manual = (out / 'A-manual-run.txt').read_text() if (out / 'A-manual-run.txt').exists() else ''
 summary['A']['manual_run_inside_start_period'] = ' '.join(manual.split())
 c, d = summary['C'], summary['D']
-summary['units_pattern_ok'] = (not c['transient_unit_failures'] and 'degraded' not in c['manager_states'] and 'healthy' in c['health_seen']
-                               and bool(d['transient_unit_failures']) and 'unhealthy' in d['health_seen'])
+c_ok = not c['transient_unit_failures'] and 'degraded' not in c['manager_states'] and 'healthy' in c['health_seen']
+d_ok = bool(d['transient_unit_failures']) and 'unhealthy' in d['health_seen']
+
+# G: every check podman kept (two snapshots of its last five results), with its duration
+def stamp(v):
+    m = re.match(r'^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)?', str(v))
+    if not m:
+        return None
+    frac = (m.group(2) or '0')[:6].ljust(6, '0')
+    return datetime.fromisoformat(f"{m.group(1)}.{frac}{'+00:00' if m.group(3) in (None, 'Z') else m.group(3)}").timestamp()
+
+checks = {}
+for name in ('G.log-1.json', 'G.log-2.json'):
+    try:
+        entries = json.loads((out / name).read_text() or 'null') or []
+    except (OSError, ValueError):
+        entries = []
+    for e in entries:
+        start, end = stamp(e.get('Start')), stamp(e.get('End'))
+        if start is not None and end is not None:
+            checks[e.get('Start')] = {'start': start, 'seconds': round(end - start, 1), 'exit': e.get('ExitCode')}
+g_checks = sorted(checks.values(), key=lambda x: x['start'])
+t_first = g_checks[0]['start'] if g_checks else 0
+for x in g_checks:
+    x['start'] = round(x['start'] - t_first, 1)
+g_markers = dict(l.split()[:2] for l in ((out / 'G.markers').read_text() if (out / 'G.markers').exists() else '').splitlines() if len(l.split()) >= 2)
+g = summary['G']
+g.update({'checks': g_checks, 'markers': g_markers})
+g_ok = (len(g_checks) >= 3 and g_checks[0]['exit'] == 1 and 5.0 <= g_checks[0]['seconds'] <= 9.0
+        and all(x['seconds'] < 3.0 for x in g_checks[1:]) and any(x['exit'] == 0 for x in g_checks[1:])
+        and 'healthy' in g['health_seen'] and g_markers.get('waited') == 'yes' and g_markers.get('passed') == 'yes')
+
+# F: failed checks of each unit's container from the stop on
+f_journal = load('F-journal.jsonl')
+t_stop = int((out / 'F.t_stop').read_text()) if (out / 'F.t_stop').exists() else 0
+f = {}
+for n in ('F1', 'F2'):
+    cid = (out / f'{n}.cid').read_text().strip() if (out / f'{n}.cid').exists() else ''
+    lines = [e for e in f_journal if cid and e.get('msg', '').startswith(cid)]
+    mine = [e for e in f_journal if cid and (cid in e.get('msg', '') or f'hc-{n.lower()}' in e.get('msg', ''))]
+    f[n] = {
+        'container': cid[:12],
+        'checks_before_stop': sum(1 for e in mine if e['t'] < t_stop and 'health_status' in e['msg']),
+        'failed_checks_while_stopping': [f"+{(e['t'] - t_stop) / 1000:.1f}s{e['msg'][64:140]}" for e in lines
+                                         if e['t'] >= t_stop and failed_re.match(e['msg'])],
+        'health_check_errors_while_stopping': [e['msg'][:200] for e in mine if e['t'] >= t_stop and 'health-check' in e['msg'] and 'rror' in e['msg']],
+    }
+f['stop_log'] = ' '.join(((out / 'F-stop.log').read_text() if (out / 'F-stop.log').exists() else '').split())
+f['F1_reproduces_the_failure'] = bool(f['F1']['failed_checks_while_stopping'])
+summary['F'] = f
+f_ok = (bool(f['F2']['container']) and f['F2']['checks_before_stop'] > 0 and not f['F2']['failed_checks_while_stopping']
+        and not f['F2']['health_check_errors_while_stopping'])
+summary['checks_ok'] = {'C': c_ok, 'D': d_ok, 'F2': f_ok, 'G': g_ok}
+summary['units_pattern_ok'] = c_ok and d_ok and f_ok and g_ok
 (out / 'summary.json').write_text(json.dumps(summary, indent=1) + '\n')
 print(json.dumps(summary, indent=1))
 sys.exit(0 if summary['units_pattern_ok'] else 1)

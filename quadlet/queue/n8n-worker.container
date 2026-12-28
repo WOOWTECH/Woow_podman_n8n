@@ -34,7 +34,7 @@ Environment=N8N_EVENTBUS_LOGWRITER_LOGFULLPATH=/home/node/.n8n/n8nEventLog-worke
 Environment=QUEUE_HEALTH_CHECK_ACTIVE=true
 # No crash journal in the worker: it shares the n8n user folder with the main process, so it
 # always found the main process's crash.journal and logged "Last session crashed" (see the comment
-# in n8n-webhook.container).
+# in n8n-webhook.container). The ExecStop/ExecStopPost lines below keep the main process's journal.
 Environment=N8N_DEV_RELOAD=true
 Secret=n8n-db-password,type=mount,target=n8n-db-password
 Secret=n8n-runners-auth-token,type=mount,target=n8n-runners-auth-token
@@ -42,9 +42,10 @@ Secret=n8n-valkey-password,type=mount,target=n8n-valkey-password
 Exec=worker --concurrency=@@WORKER_CONCURRENCY@@
 Label=io.woowtech.app=n8n
 LogDriver=journald
-# The first check waits up to 180 s for the worker to be ready, until it has passed once (see the
-# health check comment in n8n.container); later checks are one request with a 5 s timeout.
-HealthCmd=node -e "const f=require('fs'),m='/tmp/.woow-health-passed',end=Date.now()+(f.existsSync(m)?0:180000),ok=()=>fetch('http://127.0.0.1:5678/healthz/readiness',{signal:AbortSignal.timeout(5000)}).then(r=>r.ok,()=>false);(async()=>{for(;;){if(await ok()){try{f.writeFileSync(m,'')}catch(e){}process.exit(0)}if(Date.now()>=end)process.exit(1);await new Promise(r=>setTimeout(r,1000))}})()"
+# The first check of a container waits up to 180 s for the worker to be ready; every request has
+# its own 5 s limit; after the first pass, or when the first 180 s ended without one, a check is a
+# single request (see the health check comment in n8n.container).
+HealthCmd=node -e "process.exitCode=1;const f=require('fs'),p='/tmp/.woow-health-passed',w='/tmp/.woow-health-waited',q=()=>f.existsSync(p)||f.existsSync(w),end=Date.now()+(q()?0:180000),ok=()=>fetch('http://127.0.0.1:5678/healthz/readiness',{signal:AbortSignal.timeout(5000)}).then(r=>r.ok,()=>false);(async()=>{for(;;){if(await ok()){try{f.writeFileSync(p,'')}catch(e){}process.exit(0)}if(q())process.exit(1);if(Date.now()>=end){try{f.writeFileSync(w,'')}catch(e){}process.exit(1)}await new Promise(r=>setTimeout(r,1000))}})()"
 HealthInterval=30s
 HealthTimeout=190s
 HealthRetries=3
@@ -53,6 +54,12 @@ PodmanArgs=--stop-timeout=60
 
 [Service]
 ExecStartPre=/usr/bin/timeout 300 /bin/sh -c 'until /usr/bin/podman healthcheck run n8n >/dev/null 2>&1; do sleep 2; done'
+# Stop the container's health-check timer and a running check before podman stops the container
+# (see the comment on this line in n8n.container).
+ExecStop=-/bin/sh -c 'id=$$(cat %t/%N.cid 2>/dev/null) && timeout 10 systemctl --user stop "$$id.timer" "$$id.service" 2>/dev/null; exit 0'
+# Keep the main process's crash journal (see the comment on these lines in n8n-webhook.container).
+ExecStop=-/bin/sh -c 'rm -f %t/%N.crash-journal; if timeout 10 podman exec n8n-worker sh -c "test -e ~/.n8n/crash.journal" || test -e %t/n8n-webhook.crash-journal; then touch %t/%N.crash-journal; fi; exit 0'
+ExecStopPost=-/bin/sh -c 'test -e %t/%N.crash-journal || exit 0; timeout 10 podman exec n8n sh -c "touch ~/.n8n/crash.journal" 2>/dev/null || { d=$$(timeout 10 podman volume inspect --format "{{.Mountpoint}}" n8n_n8n_data) && { timeout 10 podman unshare test -e "$$d/crash.journal" || { timeout 10 podman unshare touch "$$d/crash.journal" && timeout 10 podman unshare chown --reference="$$d/config" "$$d/crash.journal"; } || timeout 10 podman unshare rm -f "$$d/crash.journal"; }; }; rm -f %t/%N.crash-journal; exit 0'
 SuccessExitStatus=143
 Restart=always
 RestartSec=10

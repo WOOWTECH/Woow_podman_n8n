@@ -4,19 +4,26 @@
   evaluate.py journal < journalctl-json > compact.jsonl
       keep time, identifier, unit and message of each entry (messages cut to 600 characters)
   evaluate.py report <results dir> <before|upgrade|fresh>
-      write results.json and results.md, print the table; exit 1 when the variant fails
+      write results.json and results.md, print the tables; exit 1 when the variant fails
   evaluate.py scrub <results dir> <secrets file>
       replace every generated password and the runner's host name in the results by '***'
       and fail when one is still there afterwards
 
 Requirements for each cold start of the variants that carry the change (upgrade, fresh):
-  - no transient health-check unit ("<container id>.service") failed after the start
+  - no transient health-check unit ("<container id>.service") failed after the start, nor while
+    the stack stopped (between the stop and the start)
   - the user manager never reported "degraded" and had no failed unit while the stack started
     and during the watch that follows, and it reports "running" at the end
-  - every container became healthy and every unit active
+  - every container became healthy and every unit active, and left its first-pass marker
   - no n8n process logged "Last session crashed"
+for n8n-worker.service and n8n-webhook.service, each restarted alone with the stack running:
+  - the main process's crash.journal is there before and after the restart
+  - no failed health-check unit, no "degraded", no "Last session crashed", healthy again, "running"
+for a crash of the main process (podman kill -s KILL, so no clean exit):
+  - the main process's next start logs "Last session crashed" exactly once, no other process
+    logs it, the stack is healthy again and the user manager reports "running"
 and for the whole job: every step passed (install, upgrade, the package's smoke test).
-The "before" variant (the main commit) records the same data as evidence; it fails only when the
+The "before" variant (the base commit) records the same data as evidence; it fails only when the
 evidence could not be collected (set-up or install failed, no cold start recorded).
 """
 import json
@@ -28,6 +35,8 @@ from pathlib import Path
 CONTAINERS = ['n8n-postgres', 'n8n-valkey', 'n8n', 'n8n-runners', 'n8n-worker-runners', 'n8n-worker', 'n8n-webhook']
 HC_FAILED = re.compile(r"^([0-9a-f]{64})(-startup)?\.service: Failed with result '([^']+)'")
 UNIT_FAILED = re.compile(r"^(n8n[-a-z]*\.(?:service|target)): Failed with result '([^']+)'")
+STOPPING = re.compile(r'^Stopping (n8n[-a-z]*)\.service\b')
+EVENT = re.compile(r'\bcontainer (died|health_status) ([0-9a-f]{64})\b')
 CRASHED = 'Last session crashed'
 UNIT_NAME = re.compile(r'^\S+\.(service|timer|socket|target|scope|slice|mount|path)$')
 
@@ -67,38 +76,40 @@ def read_text(path):
     return path.read_text(errors='replace').strip() if path.exists() else ''
 
 
-def id_map(cycle_dir):
+def id_map(d):
     ids = {}
     for name in ('containers-before.txt', 'containers-ready.txt', 'containers.txt'):
-        for line in read_text(cycle_dir / name).splitlines():
+        for line in read_text(d / name).splitlines():
             parts = line.split()
             if len(parts) == 2 and re.fullmatch(r'[0-9a-f]{64}', parts[0]):
                 ids[parts[0]] = parts[1]
     return ids
 
 
-def judge_cycle(out, rec, strict):
-    d = out / rec['dir']
-    ids = id_map(d)
+def secs(t, t0):
+    return round((t - t0) / 1000, 1)
+
+
+def window_common(d, t_start, t_end, ids, ready_flag):
+    """What every judged window has in common: health-check unit failures, n8n unit failures,
+    "Last session crashed" lines, the user manager samples, readiness, markers, the final state."""
     journal = read_jsonl(d / 'journal.jsonl')
-    t_stop, t_start, t_end = rec['t_stop'], rec['t_start'], rec['t_end']
-    hc_start, hc_stop, unit_failures, crashed, check_output = [], [], [], {}, {'unhealthy': 0, 'starting': 0}
+    hc_after, unit_failures, crashed = [], [], {}
     for e in journal:
         t, msg = e.get('t', 0), e.get('msg', '')
+        if t < t_start:
+            continue
         m = HC_FAILED.match(msg)
         if m:
-            item = {'container': ids.get(m.group(1), 'unknown ' + m.group(1)[:12]),
-                    'unit': m.group(1)[:12] + (m.group(2) or '') + '.service', 'result': m.group(3),
-                    'seconds_after_start': round((t - t_start) / 1000, 1)}
-            (hc_start if t >= t_start else hc_stop).append(item)
+            hc_after.append({'container': ids.get(m.group(1), 'unknown ' + m.group(1)[:12]),
+                             'unit': m.group(1)[:12] + (m.group(2) or '') + '.service', 'result': m.group(3),
+                             'seconds_after_start': secs(t, t_start)})
             continue
         m = UNIT_FAILED.match(msg)
-        if m and t >= t_start:
-            unit_failures.append({'unit': m.group(1), 'result': m.group(2), 'seconds_after_start': round((t - t_start) / 1000, 1)})
-        if CRASHED in msg and t >= t_start:
+        if m:
+            unit_failures.append({'unit': m.group(1), 'result': m.group(2), 'seconds_after_start': secs(t, t_start)})
+        if CRASHED in msg:
             crashed[e.get('id', '?')] = crashed.get(e.get('id', '?'), 0) + 1
-        if e.get('id') == 'podman' and msg.strip() in check_output and t >= t_start:
-            check_output[msg.strip()] += 1
     samples = [s for s in read_jsonl(d / 'samples.jsonl') if t_start <= s.get('t', 0) <= t_end]
     states = {}
     for s in samples:
@@ -112,40 +123,110 @@ def judge_cycle(out, rec, strict):
         if s.get('state') != 'degraded':
             continue
         units = set(s.get('failed', '').split())
-        (carried if units and units <= prestart_failed else degraded).append(round((s['t'] - t_start) / 1000, 1))
+        (carried if units and units <= prestart_failed else degraded).append(secs(s['t'], t_start))
     failed_seen = sorted({u for s in samples for u in s.get('failed', '').split() if u} - prestart_failed)
     ready_raw = {}
     try:
         ready_raw = json.loads(read_text(d / 'ready.json') or '{}')
     except ValueError:
         pass
-    ready = {c: (round((ready_raw[c] - t_start) / 1000, 1) if isinstance(ready_raw.get(c), int) else None) for c in CONTAINERS}
+    ready = {c: (secs(ready_raw[c], t_start) if isinstance(ready_raw.get(c), int) else None) for c in CONTAINERS}
     markers = dict(line.split()[:2] for line in read_text(d / 'markers.txt').splitlines() if len(line.split()) >= 2)
-    final_state = read_text(d / 'final-state.txt')
-    final_failed = [line.split()[0] for line in read_text(d / 'final-failed.txt').splitlines() if line.strip()]
-    result = {
-        'cycle': f"{rec['label']}-{rec['n']}", 'kind': rec['kind'],
-        'ready': bool(rec.get('ready')) and all(v is not None for v in ready.values()),
+    prestart = read_text(d / 'prestart-state.txt')
+    return {
+        'ready': bool(ready_flag) and all(v is not None for v in ready.values()),
         'healthy_after_seconds': ready,
-        'health_check_unit_failures': hc_start,
+        'health_check_unit_failures': hc_after,
         'n8n_unit_failures': unit_failures,
-        'failing_check_outputs': check_output,
         'manager_samples': len(samples), 'manager_states': states,
         'degraded_at_seconds': degraded[:20], 'degraded_samples': len(degraded),
         'failed_units_seen': failed_seen,
-        'prestart_state': read_text(d / 'prestart-state.txt').splitlines()[0] if read_text(d / 'prestart-state.txt') else '',
+        'prestart_state': prestart.splitlines()[0] if prestart else '',
         'prestart_failed_units': sorted(prestart_failed), 'degraded_samples_from_prestart_failures': len(carried),
-        'final_manager_state': final_state, 'final_failed_units': final_failed,
+        'final_manager_state': read_text(d / 'final-state.txt'),
+        'final_failed_units': [line.split()[0] for line in read_text(d / 'final-failed.txt').splitlines() if line.strip()],
         'last_session_crashed': crashed,
-        'crash_journal_after_stop': rec.get('crash_journal_after_stop'),
         'passed_check_marker': markers,
-        'stop_phase_health_check_unit_failures': hc_stop,
     }
-    # the changed units mark a container's first passed check in its /tmp (main has no marker)
+
+
+def clean_window(r):
+    return (r['ready'] and not r['health_check_unit_failures'] and not r['degraded_samples'] and not r['failed_units_seen']
+            and r['final_manager_state'] == 'running' and not r['final_failed_units'] and r['manager_samples'] > 0)
+
+
+def stop_analysis(d, rec, ids):
+    """The stop phase of a cold start: health-check units that failed between the stop and the start,
+    and per container the time from its unit's "Stopping" to the container's death, plus the last
+    timer-driven check (a health_status event of the "<id>.service" unit) before the stop."""
+    t_stop, t_start = rec['t_stop'], rec['t_start']
+    by_name = {}
+    for cid, name in ids.items():
+        by_name.setdefault(name, set()).add(cid)
+    failures, windows = [], {c: {} for c in CONTAINERS}
+    for e in read_jsonl(d / 'journal.jsonl'):
+        t, msg, unit = e.get('t', 0), e.get('msg', ''), e.get('unit', '')
+        if t >= t_start:
+            break
+        m = HC_FAILED.match(msg)
+        if m and t >= t_stop:
+            failures.append({'container': ids.get(m.group(1), 'unknown ' + m.group(1)[:12]),
+                             'unit': m.group(1)[:12] + (m.group(2) or '') + '.service', 'result': m.group(3),
+                             'seconds_after_stop': secs(t, t_stop)})
+            continue
+        m = STOPPING.match(msg)
+        if m and t >= t_stop and m.group(1) in windows:
+            windows[m.group(1)].setdefault('stopping', secs(t, t_stop))
+            continue
+        m = EVENT.search(msg)
+        if m and m.group(2) in ids:
+            name = ids[m.group(2)]
+            if m.group(1) == 'died' and t >= t_stop:
+                windows[name].setdefault('died', secs(t, t_stop))
+            elif m.group(1) == 'health_status' and t < t_stop and unit == m.group(2) + '.service':
+                windows[name]['last_timer_check'] = secs(t, t_stop)
+    for w in windows.values():
+        if 'stopping' in w and 'died' in w:
+            w['seconds'] = round(w['died'] - w['stopping'], 1)
+    return failures, windows
+
+
+def judge_cycle(out, rec, strict):
+    d = out / rec['dir']
+    ids = id_map(d)
+    r = window_common(d, rec['t_start'], rec['t_end'], ids, rec.get('ready'))
+    stop_failures, windows = stop_analysis(d, rec, ids)
+    result = {'cycle': f"{rec['label']}-{rec['n']}", 'kind': rec['kind'], **r,
+              'crash_journal_after_stop': rec.get('crash_journal_after_stop'),
+              'stop_phase_health_check_unit_failures': stop_failures, 'stop_windows': windows}
+    # the changed units mark a container's first passed check in its /tmp (the base has no marker)
+    markers = r['passed_check_marker']
     markers_ok = not strict or (len(markers) == len(CONTAINERS) and all(v == 'yes' for v in markers.values()))
-    result['pass'] = (result['ready'] and not hc_start and not unit_failures and not degraded
-                      and not failed_seen and final_state == 'running' and not final_failed and not crashed
-                      and len(samples) > 0 and markers_ok)
+    result['pass'] = (clean_window(r) and not r['n8n_unit_failures'] and not r['last_session_crashed'] and markers_ok
+                      and (not strict or not stop_failures))
+    return result
+
+
+def judge_restart(out, rec, strict):
+    d = out / rec['dir']
+    r = window_common(d, rec['t_start'], rec['t_end'], id_map(d), rec.get('ready'))
+    result = {'unit': rec['unit'], **r, 'crash_journal_before': rec.get('crash_journal_before'),
+              'crash_journal_after': rec.get('crash_journal_after')}
+    kept = rec.get('crash_journal_before') == 'present' and rec.get('crash_journal_after') == 'present'
+    result['main_crash_journal_kept'] = kept
+    result['pass'] = clean_window(r) and not r['last_session_crashed'] and (not strict or kept)
+    return result
+
+
+def judge_crash(out, rec, strict):
+    d = out / rec['dir']
+    r = window_common(d, rec['t_start'], rec['t_end'], id_map(d), rec.get('ready'))
+    result = {**r, **{k: rec.get(k) for k in ('crash_journal_before', 'crash_journal_after', 'main_restarted',
+                                               'worker_restarted', 'webhook_restarted')}}
+    crashed = r['last_session_crashed']
+    result['main_reported_the_crash'] = crashed.get('n8n', 0) == 1 and sum(crashed.values()) == 1
+    result['pass'] = (r['ready'] and bool(rec.get('main_restarted')) and r['final_manager_state'] == 'running'
+                      and not r['final_failed_units'] and (not strict or result['main_reported_the_crash']))
     return result
 
 
@@ -157,10 +238,10 @@ def report(out, variant):
     except ValueError:
         pass
     steps = read_jsonl(out / 'steps.jsonl')
-    records = read_jsonl(out / 'cycles.jsonl')
-    cycles = []
-    for rec in records:
-        cycles.append(judge_cycle(out, rec, strict))
+    cycles = [judge_cycle(out, rec, strict) for rec in read_jsonl(out / 'cycles.jsonl')]
+    restarts = [judge_restart(out, rec, strict) for rec in read_jsonl(out / 'restarts.jsonl')]
+    crash_rec = read_jsonl(out / 'main-crash.json')
+    crash = judge_crash(out, crash_rec[0], strict) if crash_rec else None
     failed_steps = [s['step'] for s in steps if s.get('rc') != 0]
     expected = run.get('cycles', 5)
     res = {
@@ -168,6 +249,7 @@ def report(out, variant):
         'commits': {k: run.get(k) for k in ('head', 'base', 'main_head')},
         'steps': steps, 'failed_steps': failed_steps,
         'cycles_expected': expected, 'cycles_recorded': len(cycles), 'cycles': cycles,
+        'restarts': restarts, 'main_crash': crash,
         'totals': {
             'health_check_unit_failures': sum(len(c['health_check_unit_failures']) for c in cycles),
             'degraded_samples': sum(c['degraded_samples'] for c in cycles),
@@ -176,7 +258,8 @@ def report(out, variant):
         },
     }
     if strict:
-        res['pass'] = bool(run) and not failed_steps and len(cycles) == expected and all(c['pass'] for c in cycles)
+        res['pass'] = (bool(run) and not failed_steps and len(cycles) == expected and all(c['pass'] for c in cycles)
+                       and len(restarts) == 2 and all(r['pass'] for r in restarts) and bool(crash) and crash['pass'])
     else:
         installed = any(s['step'].startswith('install-') and not s['step'].endswith('first-run') and s.get('rc') == 0 for s in steps)
         res['pass'] = bool(run) and installed and len(cycles) == expected
@@ -185,18 +268,44 @@ def report(out, variant):
     (out / 'results.json').write_text(json.dumps(res, indent=1) + '\n')
     lines = [f"# Cold starts: {variant} ({'must pass' if strict else 'evidence'})", '',
              f"commit {str(res['commits'].get('head'))[:12]}, main {str(res['commits'].get('main_head'))[:12]}, "
-             f"merge base {str(res['commits'].get('base'))[:12]}", '',
+             f"base {str(res['commits'].get('base'))[:12]}", '',
              '| step | rc | s |', '|---|---|---|']
     lines += [f"| {s['step']} | {s['rc']} | {s.get('seconds', '')} |" for s in steps]
-    lines += ['', '| cold start | kind | all healthy (s) | failed health-check units | degraded samples | failed units seen | final state | Last session crashed | pass |',
-              '|---|---|---|---|---|---|---|---|---|']
+    lines += ['', '| cold start | kind | all healthy (s) | failed health-check units | degraded samples | failed units seen | final state | Last session crashed | stop phase: failed checks | pass |',
+              '|---|---|---|---|---|---|---|---|---|---|']
     for c in cycles:
         worst = max((v for v in c['healthy_after_seconds'].values() if v is not None), default=None)
         hc = ', '.join(f"{f['container']} +{f['seconds_after_start']}s" for f in c['health_check_unit_failures']) or '0'
         crashed = ', '.join(f'{k} x{v}' for k, v in c['last_session_crashed'].items()) or '0'
+        stop = ', '.join(f"{f['container']} +{f['seconds_after_stop']}s" for f in c['stop_phase_health_check_unit_failures']) or '0'
         lines.append(f"| {c['cycle']} | {c['kind']} | {worst if c['ready'] else 'NOT READY'} | {hc} | {c['degraded_samples']} | "
-                     f"{' '.join(c['failed_units_seen']) or '-'} | {c['final_manager_state'] or '?'} | {crashed} | {'yes' if c['pass'] else 'NO'} |")
-    lines += ['', f"Stop phases: {res['totals']['stop_phase_health_check_unit_failures']} failed health-check unit(s) (information only).",
+                     f"{' '.join(c['failed_units_seen']) or '-'} | {c['final_manager_state'] or '?'} | {crashed} | {stop} | {'yes' if c['pass'] else 'NO'} |")
+    lines += ['', 'Stop phases (seconds after the stop): Stopping -> container died; the last timer check before the stop.', '',
+              '| cold start | ' + ' | '.join(CONTAINERS) + ' |', '|---|' + '---|' * len(CONTAINERS)]
+    for c in cycles:
+        cells = []
+        for name in CONTAINERS:
+            w = c['stop_windows'].get(name, {})
+            cell = f"{w['stopping']}->{w['died']}" if 'seconds' in w else '-'
+            if 'last_timer_check' in w:
+                cell += f" (check {w['last_timer_check']})"
+            cells.append(cell)
+        lines.append(f"| {c['cycle']} | " + ' | '.join(cells) + ' |')
+    lines += ['', '| restarted alone | main crash.journal before -> after | failed health-check units | degraded samples | Last session crashed | final state | pass |',
+              '|---|---|---|---|---|---|---|']
+    for r in restarts:
+        hc = ', '.join(f"{f['container']} +{f['seconds_after_start']}s" for f in r['health_check_unit_failures']) or '0'
+        crashed = ', '.join(f'{k} x{v}' for k, v in r['last_session_crashed'].items()) or '0'
+        lines.append(f"| {r['unit']} | {r['crash_journal_before']} -> {r['crash_journal_after']} | {hc} | {r['degraded_samples']} | "
+                     f"{crashed} | {r['final_manager_state'] or '?'} | {'yes' if r['pass'] else 'NO'} |")
+    if crash:
+        crashed = ', '.join(f'{k} x{v}' for k, v in crash['last_session_crashed'].items()) or 'none'
+        lines += ['', f"Crash of the main process (podman kill -s KILL): main restarted {crash['main_restarted']}, worker restarted "
+                      f"{crash['worker_restarted']}, webhook restarted {crash['webhook_restarted']}; 'Last session crashed': {crashed}; "
+                      f"crash.journal {crash['crash_journal_before']} -> {crash['crash_journal_after']}; healthy again "
+                      f"{crash['ready']}; final state {crash['final_manager_state'] or '?'}; pass {'yes' if crash['pass'] else 'NO'}."]
+    lines += ['', f"Stop phases: {res['totals']['stop_phase_health_check_unit_failures']} failed health-check unit(s)"
+                  + (' (must be 0).' if strict else ' (information only).'),
               f"Result: {'PASS' if res['pass'] else 'FAIL'}" + ('' if strict else f" (defect reproduced: {res['defect_reproduced']})")]
     (out / 'results.md').write_text('\n'.join(lines) + '\n')
     print('\n'.join(lines))
