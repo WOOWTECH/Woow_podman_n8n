@@ -26,14 +26,29 @@ Secret=n8n-runners-auth-token,type=env,target=N8N_RUNNERS_AUTH_TOKEN
 Label=io.woowtech.app=n8n
 LogDriver=journald
 # task-runner-launcher health server: GET :5680/healthz (alpine base, busybox wget).
-HealthCmd=wget -q -O /dev/null http://127.0.0.1:5680/healthz || exit 1
+# The first check of a container waits up to 60 s for the launcher; every request has its own 5 s
+# limit; after the first pass, or when the first 60 s ended without one, a check is a single
+# request (the markers: see the health check comment in n8n.container). HealthStartPeriod
+# equals the wait here, so a check that fails after the first 60 s counts toward unhealthy at once
+# (only the main process has a longer start period). When the 60 s are over, the wait loop lets
+# its running request finish and then fails (trap "exit 1" TERM, see n8n-postgres.container).
+HealthCmd=if test -e /tmp/.woow-health-passed || test -e /tmp/.woow-health-waited; then timeout 5 wget -q -T 5 -O /dev/null http://127.0.0.1:5680/healthz || false; else timeout 60 sh -c 'trap "exit 1" TERM; until timeout 5 wget -q -T 5 -O /dev/null http://127.0.0.1:5680/healthz; do sleep 1; done' || { test -e /tmp/.woow-health-passed || touch /tmp/.woow-health-waited 2>/dev/null; false; }; fi && { touch /tmp/.woow-health-passed 2>/dev/null; true; }
 HealthInterval=30s
-HealthTimeout=5s
+HealthTimeout=70s
 HealthRetries=3
 HealthStartPeriod=60s
 PodmanArgs=--stop-timeout=60
 
 [Service]
+# Stop the container's health-check timer and a running check before podman stops the container
+# (see the comment on this line in n8n.container): this launcher takes about 4.5 s to stop after
+# its broker, the main process, went away first.
+ExecStop=-/bin/sh -c 'id=$$(cat %t/%N.cid 2>/dev/null) && timeout 10 systemctl --user stop --job-mode=ignore-dependencies "$$id.timer" "$$id.service" 2>/dev/null; exit 0'
+# A reboot: while the whole user manager stops (5 s in all on Ubuntu, see the comment on this line
+# in quadlet/queue/n8n-worker.container), this launcher is stopped at once. It stops after its
+# broker, the main process, and would answer SIGTERM only after its 5 s reconnect wait, past the
+# limit; it holds no state. A normal stop or restart is not affected. Errors are ignored.
+ExecStop=-/bin/sh -c 'test "$$(timeout 2 systemctl --user is-system-running 2>/dev/null)" = stopping || exit 0; echo "the user manager is stopping: %N gets 0 s"; timeout 10 podman stop --ignore --time 0 --cidfile=%t/%N.cid >/dev/null 2>&1; exit 0'
 # A container stopped by systemd is stopped with SIGTERM: an entrypoint that does not
 # trap it exits 143 (128+15), which would leave the unit failed after a clean stop.
 SuccessExitStatus=143
