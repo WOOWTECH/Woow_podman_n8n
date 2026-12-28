@@ -6,7 +6,9 @@
 #   podman-behaviour  how podman 4.9.3 treats health checks that run before a service is ready,
 #                     while a container stops, and when another check passes meanwhile; how a
 #                     container ends when the whole user manager stops (as at a reboot), also
-#                     one that does not end on SIGTERM, with the worker's early stop
+#                     one that does not end on SIGTERM, with the worker's early stop; the Valkey
+#                     probe while Valkey does not answer; what a first wait leaves behind when it
+#                     ends while its probe hangs, and why that matters in PostgreSQL
 #   cold-start        before:  the base commit (the main commit this branch is based on; on main
 #                              the main commit before this one): the evidence before the change
 #                     upgrade: the base commit, then scripts/upgrade.sh to this commit
@@ -62,7 +64,7 @@ jobs:
           shellcheck -x tests/cold-start/*.sh
       - name: Prepare a rootless Podman 4.9.3 runner with a linger test user
         run: bash tests/cold-start/prepare-runner.sh
-      - name: Experiments A-I
+      - name: Experiments A-L
         run: bash tests/cold-start/podman-behaviour.sh
       - name: Keep the results (logs and JSON only)
         if: always()

@@ -382,13 +382,13 @@ EOF
   as_user podman run --rm --network none --entrypoint node docker.io/n8nio/n8n:2.43.6 -e "$script"
 }
 
-image_tools() { # the programs the health checks call exist in the pinned images
+image_tools() { # the programs the health checks call exist in the pinned images; which timeout each has
   local entry ref id tag rc=0 out want c
   for entry in "${IMAGES[@]}"; do
     read -r ref id tag <<<"$entry"
     # shellcheck disable=SC2016 # the container's shell expands $c
     out=$(as_user podman run --rm --network none --entrypoint /bin/sh "$tag" -c \
-      'for c in sh timeout sleep touch test wget pg_isready node; do printf "%s=%s " "$c" "$(command -v "$c" || echo missing)"; done')
+      'for c in sh timeout sleep touch test wget pg_isready node; do printf "%s=%s " "$c" "$(command -v "$c" || echo missing)"; done; printf "timeout-is=%s" "$(readlink -f "$(command -v timeout)" 2>/dev/null || echo unknown)"')
     echo "$tag: $out"
     case $tag in
       *postgres*) want='sh timeout sleep touch test pg_isready' ;;

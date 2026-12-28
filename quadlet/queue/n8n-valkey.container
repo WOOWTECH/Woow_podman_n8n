@@ -14,10 +14,15 @@ Exec=/bin/sh /usr/local/bin/start-valkey.sh start
 Label=io.woowtech.app=n8n
 LogDriver=journald
 # The first check of a container waits up to 60 s for Valkey (an AOF load answers LOADING); every
-# ping has its own limit (valkey-cli itself has none: start-valkey.sh gives it 4 s, the check 5 s
-# around the script); after the first pass, or when the first 60 s ended without one, a check is a
-# single ping (see the health check comment in n8n.container).
-HealthCmd=if test -e /tmp/.woow-health-passed || test -e /tmp/.woow-health-waited; then timeout 5 /bin/sh /usr/local/bin/start-valkey.sh health || false; else timeout 60 sh -c 'until timeout 5 /bin/sh /usr/local/bin/start-valkey.sh health; do sleep 1; done' || { test -e /tmp/.woow-health-passed || touch /tmp/.woow-health-waited 2>/dev/null; false; }; fi && { touch /tmp/.woow-health-passed 2>/dev/null; true; }
+# ping has its own limit. valkey-cli has no reply limit of its own (its -t covers only the
+# connection), so start-valkey.sh runs it under timeout 4 itself: the image's busybox timeout
+# signals only the program it starts, and the check's timeout 5 around the script is the outer
+# bound. After the first pass, or when the first 60 s ended without one, a check is a single ping
+# (the markers: see the health check comment in n8n.container). HealthStartPeriod equals the wait
+# here, so a check that fails after the first 60 s counts toward unhealthy at once (only the main
+# process has a longer start period). When the 60 s are over, the wait loop lets its running ping
+# finish and then fails (trap "exit 1" TERM, see n8n-postgres.container): no ping is left behind.
+HealthCmd=if test -e /tmp/.woow-health-passed || test -e /tmp/.woow-health-waited; then timeout 5 /bin/sh /usr/local/bin/start-valkey.sh health || false; else timeout 60 sh -c 'trap "exit 1" TERM; until timeout 5 /bin/sh /usr/local/bin/start-valkey.sh health; do sleep 1; done' || { test -e /tmp/.woow-health-passed || touch /tmp/.woow-health-waited 2>/dev/null; false; }; fi && { touch /tmp/.woow-health-passed 2>/dev/null; true; }
 HealthInterval=10s
 HealthTimeout=70s
 HealthRetries=5

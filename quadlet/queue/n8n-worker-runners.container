@@ -17,8 +17,11 @@ Label=io.woowtech.app=n8n
 LogDriver=journald
 # The first check of a container waits up to 60 s for the launcher; every request has its own 5 s
 # limit; after the first pass, or when the first 60 s ended without one, a check is a single
-# request (see the health check comment in n8n.container).
-HealthCmd=if test -e /tmp/.woow-health-passed || test -e /tmp/.woow-health-waited; then timeout 5 wget -q -T 5 -O /dev/null http://127.0.0.1:5680/healthz || false; else timeout 60 sh -c 'until timeout 5 wget -q -T 5 -O /dev/null http://127.0.0.1:5680/healthz; do sleep 1; done' || { test -e /tmp/.woow-health-passed || touch /tmp/.woow-health-waited 2>/dev/null; false; }; fi && { touch /tmp/.woow-health-passed 2>/dev/null; true; }
+# request (the markers: see the health check comment in n8n.container). HealthStartPeriod
+# equals the wait here, so a check that fails after the first 60 s counts toward unhealthy at once
+# (only the main process has a longer start period). When the 60 s are over, the wait loop lets
+# its running request finish and then fails (trap "exit 1" TERM, see n8n-postgres.container).
+HealthCmd=if test -e /tmp/.woow-health-passed || test -e /tmp/.woow-health-waited; then timeout 5 wget -q -T 5 -O /dev/null http://127.0.0.1:5680/healthz || false; else timeout 60 sh -c 'trap "exit 1" TERM; until timeout 5 wget -q -T 5 -O /dev/null http://127.0.0.1:5680/healthz; do sleep 1; done' || { test -e /tmp/.woow-health-passed || touch /tmp/.woow-health-waited 2>/dev/null; false; }; fi && { touch /tmp/.woow-health-passed 2>/dev/null; true; }
 HealthInterval=30s
 HealthTimeout=70s
 HealthRetries=3

@@ -5,9 +5,11 @@
 #   1. n8nio/n8n and n8nio/runners carry the same version (an upstream requirement).
 #   2. The toypark1234 fixture also renders with the optional runner sidecar, which is
 #      what that host installs (N8N_RUNNERS_MODE=external).
-#   3. Every container's first health check waits for readiness, every probe has its own short
-#      limit, both markers end the waiting (a check looks for them once, when it starts), and
-#      HealthTimeout is longer than the wait plus a probe.
+#   3. Every container's first health check waits for readiness and decides once, when it starts,
+#      whether it waits (no marker read inside the wait loop, directly or through a helper: only
+#      the two known forms pass), every probe has its own short limit (Valkey's client inside its
+#      script too), a shell wait leaves no probe behind when it is over, and HealthTimeout is
+#      longer than the wait plus a probe.
 #   4. N8N_DEV_RELOAD=true (no crash journal) is set for the worker and the webhook processor
 #      only, never for the main process.
 #   5. Every container unit stops its health-check timer before podman stops the container,
@@ -36,20 +38,28 @@ run_variant fixture-toypark1234+optional "$REPO/tests/fixtures/toypark1234.env" 
 #    run, also inside HealthStartPeriod, fails the check's transient systemd unit (the user manager
 #    reports "degraded" until the next run). So a container's first check waits for readiness; the
 #    markers /tmp/.woow-health-passed (first pass) and /tmp/.woow-health-waited (the first wait
-#    ended without a pass) make every later check a single probe. A check looks for the markers
-#    once, when it starts: a marker that another check writes meanwhile must not fail a wait that
-#    is running (the shell wait loop is only "until <probe>; do sleep 1; done", the node loop has
-#    no existsSync). The wait is the "else timeout N sh -c" of a shell check or the "?0:<ms>" of a
-#    node check; every probe has its own limit ("then timeout N" and "until timeout N" of a shell
-#    check, AbortSignal.timeout(<ms>) of a node check). Podman 4.9.3 counts a check that took longer
-#    than HealthTimeout as failed, so HealthTimeout must be longer than the wait plus one probe.
+#    ended without a pass) make every later check a single probe. A check decides once, when it
+#    starts, whether it waits: a marker that another check writes meanwhile must not end a wait
+#    that is running, so no marker is looked at inside the wait loop, neither directly nor through
+#    a helper (the race of the first form: "do test -e <marker> && exit 1", "if(q())process.exit(1)"
+#    with q=()=>f.existsSync(...)). Only the two known forms below pass, with their probe and
+#    numbers free. Every probe has its own limit ("then timeout N" and "until timeout N" of a shell
+#    check, AbortSignal.timeout(<ms>) of a node check); the Valkey probe is a script, so the client
+#    inside it (valkey-cli, no reply limit of its own) needs its own shorter "timeout N": the
+#    images' busybox timeout signals only the program it starts. When a shell check's wait is over,
+#    its loop lets the running probe finish (trap "exit 1" TERM) instead of leaving it behind as a
+#    child of the container's PID 1 (PostgreSQL takes such a child's exit status 2 for a crashed
+#    backend). Podman 4.9.3 counts a check that took longer than HealthTimeout as failed, so
+#    HealthTimeout must be longer than the wait plus one probe.
 hc_problems=''
 hc_units=0
-re_shell_quick='^if test -e /tmp/[.]woow-health-passed [|][|] test -e /tmp/[.]woow-health-waited; then timeout ([0-9]+) '
-re_shell_wait='; else timeout ([0-9]+) sh -c .until timeout ([0-9]+) [^;]*; do sleep 1; done. '
-re_node_wait='[?]0:([0-9]+)[)]'
-re_node_probe='AbortSignal[.]timeout[(]([0-9]+)[)]'
+re_shell='^if test -e /tmp/[.]woow-health-passed [|][|] test -e /tmp/[.]woow-health-waited; then timeout ([0-9]+) ([^;]+) [|][|] false; else timeout ([0-9]+) sh -c .trap "exit 1" TERM; until timeout ([0-9]+) ([^;]+); do sleep 1; done. [|][|] [{] test -e /tmp/[.]woow-health-passed [|][|] touch /tmp/[.]woow-health-waited 2>/dev/null; false; [}]; fi && [{] touch /tmp/[.]woow-health-passed 2>/dev/null; true; [}]$'
+re_node='^node -e "process[.]exitCode=1;const f=require[(].fs.[)],p=./tmp/[.]woow-health-passed.,w=./tmp/[.]woow-health-waited.,m=f[.]existsSync[(]p[)][|][|]f[.]existsSync[(]w[)],end=Date[.]now[(][)][+][(]m[?]0:([0-9]+)[)],ok=[(][)]=>fetch[(].(http://127[.]0[.]0[.]1:[0-9]+/[a-z/]+).,[{]signal:AbortSignal[.]timeout[(]([0-9]+)[)][}][)][.]then[(]r=>r[.]ok,[(][)]=>false[)];[(]async[(][)]=>[{]for[(];;[)][{]if[(]await ok[(][)][)][{]try[{]f[.]writeFileSync[(]p,..[)][}]catch[(]e[)][{][}]process[.]exit[(]0[)][}]if[(]m[)]process[.]exit[(]1[)];if[(]Date[.]now[(][)]>=end[)][{]try[{]f[.]writeFileSync[(]w,..[)][}]catch[(]e[)][{][}]process[.]exit[(]1[)][}]await new Promise[(]r=>setTimeout[(]r,1000[)][)][}][}][)][(][)]"$'
+re_read='[.](exists|stat|lstat|access|readFile|open|opendir|readdir)(Sync)?[(]|[.]promises[.]'
+re_fn='([A-Za-z_$][A-Za-z0-9_$]*)=(async *)?(function *[(]|([(][^)]*[)]|[A-Za-z_$][A-Za-z0-9_$]*) *=>)|function +([A-Za-z_$][A-Za-z0-9_$]*) *[(]'
 re_seconds='^([0-9]+)s$'
+valkey_cli_limit=$(sed -n '/^  health)/,/;;/{/^[[:space:]]*#/d;s/.*[^A-Za-z_]timeout \([0-9][0-9]*\) valkey-cli .*/\1/p;}' "$REPO/config/start-valkey.sh")
+valkey_cli_limit=${valkey_cli_limit%%$'\n'*}
 for f in "$REPO"/quadlet/*.container "$REPO"/quadlet/optional/*.container "$REPO"/quadlet/queue/*.container; do
   [[ -f $f ]] || continue
   hc_units=$((hc_units + 1))
@@ -60,27 +70,62 @@ for f in "$REPO"/quadlet/*.container "$REPO"/quadlet/optional/*.container "$REPO
     hc_problems+=" $unit: HealthCmd does not use both markers (first pass, first wait over);"
     continue
   fi
-  hc_probe=''
-  if [[ $cmd =~ $re_shell_quick ]]; then
-    hc_quick=${BASH_REMATCH[1]}
-    if ! [[ $cmd =~ $re_shell_wait ]]; then
-      hc_problems+=" $unit: its wait is not 'else timeout N sh -c' around 'until timeout N <probe>; do sleep 1; done';"
-      continue
-    fi
-    hc_wait=${BASH_REMATCH[1]}
-    hc_probe=$((BASH_REMATCH[2] > hc_quick ? BASH_REMATCH[2] : hc_quick))
-  elif [[ $cmd =~ $re_node_wait ]]; then
-    hc_wait=$((BASH_REMATCH[1] / 1000))
-    if [[ $cmd =~ $re_node_probe ]]; then hc_probe=$(((BASH_REMATCH[1] + 999) / 1000)); fi
-    if [[ $cmd != *'for(;;)'* || ${cmd#*'for(;;)'} == *existsSync* ]]; then
+  if [[ $cmd == 'node -e '* ]]; then
+    # the race, directly: a marker read inside the loop
+    hc_loop=${cmd#*'for(;;)'}
+    if [[ $cmd != *'for(;;)'* || $hc_loop =~ $re_read ]]; then
       hc_problems+=" $unit: its HealthCmd looks at the markers inside its loop, not once when it starts;"
       continue
     fi
+    # the race through a helper: a function defined before the loop that reads a marker, called in the loop
+    hc_rest=${cmd%%'for(;;)'*} hc_helper=''
+    while [[ $hc_rest =~ $re_fn ]]; do
+      hc_name=${BASH_REMATCH[1]:-${BASH_REMATCH[5]}}
+      hc_rest=${hc_rest#*"${BASH_REMATCH[0]}"}
+      hc_body=${hc_rest%%;*}
+      re_call='(^|[^A-Za-z0-9_$.])'"$hc_name"'[(]'
+      if [[ $hc_body =~ $re_read && $hc_loop =~ $re_call ]]; then hc_helper=$hc_name; fi
+    done
+    if [[ -n $hc_helper ]]; then
+      hc_problems+=" $unit: its HealthCmd looks at the markers inside its loop through $hc_helper(), not once when it starts;"
+      continue
+    fi
+    if ! [[ $cmd =~ $re_node ]]; then
+      hc_problems+=" $unit: its node HealthCmd is not the known form that decides once whether it waits (see check 3);"
+      continue
+    fi
+    hc_wait=$((BASH_REMATCH[1] / 1000))
+    hc_probe=$(((BASH_REMATCH[3] + 999) / 1000))
   else
-    hc_problems+=" $unit: cannot read the wait of its HealthCmd;"
-    continue
+    # the race in a shell check: a marker test inside the wait loop (sh -c '...')
+    hc_loop=${cmd#*" sh -c '"}
+    hc_loop=${hc_loop%%"'"*}
+    if [[ $cmd == *" sh -c '"* && $hc_loop == *woow-health* ]]; then
+      hc_problems+=" $unit: its HealthCmd looks at the markers inside its wait loop, not once when it starts;"
+      continue
+    fi
+    if [[ $cmd == *" sh -c '"* && $hc_loop != 'trap "exit 1" TERM; until '* ]]; then
+      hc_problems+=" $unit: its wait loop leaves a running probe behind when the wait is over (no trap \"exit 1\" TERM first);"
+      continue
+    fi
+    if ! [[ $cmd =~ $re_shell ]]; then
+      hc_problems+=" $unit: its shell HealthCmd is not the known form that decides once whether it waits (see check 3);"
+      continue
+    fi
+    hc_quick=${BASH_REMATCH[1]} hc_wait=${BASH_REMATCH[3]} hc_loop_limit=${BASH_REMATCH[4]}
+    hc_quick_probe=${BASH_REMATCH[2]} hc_loop_probe=${BASH_REMATCH[5]}
+    if [[ $hc_quick_probe != "$hc_loop_probe" || $hc_quick_probe == *"'"* || $hc_quick_probe == *woow-health* ]]; then
+      hc_problems+=" $unit: its single probe and the probe of its wait loop differ or look at a marker;"
+      continue
+    fi
+    hc_probe=$((hc_loop_limit > hc_quick ? hc_loop_limit : hc_quick))
+    if [[ $hc_quick_probe == *start-valkey.sh\ health* ]] \
+      && { [[ -z $valkey_cli_limit ]] || ((valkey_cli_limit >= hc_quick || valkey_cli_limit >= hc_loop_limit)); }; then
+      hc_problems+=" $unit: config/start-valkey.sh health does not run valkey-cli under its own timeout shorter than the check's ${hc_quick} s;"
+      continue
+    fi
   fi
-  if [[ -z $hc_probe ]] || ((hc_probe > 10)); then
+  if ((hc_probe > 10)); then
     hc_problems+=" $unit: a probe of its HealthCmd has no limit of its own of at most 10 s;"
     continue
   fi
@@ -89,7 +134,7 @@ for f in "$REPO"/quadlet/*.container "$REPO"/quadlet/optional/*.container "$REPO
   fi
 done
 if [[ -z $hc_problems ]] && ((hc_units == 7)); then
-  echo "ok   health checks of all $hc_units containers: first wait, bounded probes, both markers checked once, within HealthTimeout"
+  echo "ok   health checks of all $hc_units containers: decide once whether to wait, first wait, bounded probes (Valkey's client too), nothing left behind after a wait, within HealthTimeout"
 else
   echo "FAIL health checks ($hc_units container units):${hc_problems:- expected 7 container units}"
   failures=$((failures + 1))
@@ -170,13 +215,13 @@ fast_problems=''
 for spec in quadlet/queue/n8n-worker.container:1 quadlet/optional/n8n-runners.container:0 quadlet/queue/n8n-worker-runners.container:0; do
   f=${spec%:*}
   want=${spec##*:}
-  line=$(grep -E "$re_fast" "$REPO/$f")
+  line=$(grep -E "$re_fast" "$REPO/$f" || true)
   if ! [[ $line =~ $re_fast ]] || [[ ${BASH_REMATCH[1]} != "$want" || ${BASH_REMATCH[2]} != "$want" ]]; then
     fast_problems+=" $f lacks the ${want} s stop while the user manager is stopping;"
   fi
 done
-note_at=$(grep -n '^ExecStop=-/bin/sh -c .rm -f %t/%N[.]crash-journal' "$REPO/quadlet/queue/n8n-worker.container" | cut -d: -f1)
-fast_at=$(grep -nE "$re_fast" "$REPO/quadlet/queue/n8n-worker.container" | cut -d: -f1)
+note_at=$({ grep -n '^ExecStop=-/bin/sh -c .rm -f %t/%N[.]crash-journal' "$REPO/quadlet/queue/n8n-worker.container" || true; } | cut -d: -f1)
+fast_at=$({ grep -nE "$re_fast" "$REPO/quadlet/queue/n8n-worker.container" || true; } | cut -d: -f1)
 if [[ -z $note_at || -z $fast_at ]] || ((fast_at < note_at)); then
   fast_problems+=" quadlet/queue/n8n-worker.container: the early stop must come after the crash-journal note;"
 fi

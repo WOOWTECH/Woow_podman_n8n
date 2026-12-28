@@ -7,9 +7,9 @@
 #
 #   tests/cold-start/podman-behaviour.sh                (results: CS_OUT, default $RUNNER_TEMP/cs-out)
 #
-# Each experiment starts one small container (the locked Valkey image, used as a plain busybox
-# shell) whose "service" is ready when /tmp/ready exists, then records once a second the state of
-# podman's transient health-check units, the user manager state and the health status.
+# Experiments A-E, G and I start one small container (the locked Valkey image, used as a plain
+# busybox shell) whose "service" is ready when /tmp/ready exists, then record once a second the
+# state of podman's transient health-check units, the user manager state and the health status.
 #   A  failing checks inside --health-start-period
 #   B  a --health-startup-cmd that fails until the service is ready
 #   C  the units' pattern (the HealthCmd of quadlet/queue/n8n-valkey.container, with a shorter
@@ -32,13 +32,22 @@
 #   I  the units' pattern when another check writes the passed marker while a check waits (a start
 #      gate passing at the same time): a check decides once, when it starts, whether it waits, so
 #      the waiting check goes on until its own probe passes instead of failing
-# The job fails when C, D, F2, G, H2, H4 or I does not behave as the units need (C: nothing fails;
-# D: the failure is seen and the container turns unhealthy; F2: no failed check while it stops;
-# G: only the first check waits, the later ones are quick, the container turns healthy; H2: the
-# manager exits in order and the container gets its SIGTERM and exits cleanly; H4: the early stop
-# runs, the container is stopped and removed and the manager exits in order before the limit;
-# I: neither the waiting timer check nor the waiting manual check fails); A, B, E, F1, H0, H1 and
-# H3 are recorded as found.
+#   J  the Valkey unit itself (its image, entrypoint, Exec=, start-valkey.sh, secret and HealthCmd)
+#      while valkey-server takes connections but does not answer (stopped with SIGSTOP): J1 a
+#      check, J0 the probe of the first form (a pipeline under the check's timeout only), J2 a
+#      check once it answers again; which timeout the image has, and which valkey-cli is left
+#   K  the units' first wait when it ends while its probe hangs: K1 this form (its wait loop lets
+#      the running probe finish: trap "exit 1" TERM), K0 the same without the trap
+#   L  the locked PostgreSQL image: a process that PostgreSQL (PID 1) adopts and that exits 2, as a
+#      pg_isready left behind by K0's form would
+# The job fails when C, D, F2, G, H2, H4, I, J or K does not behave as the units need (C: nothing
+# fails; D: the failure is seen and the container turns unhealthy; F2: no failed check while it
+# stops; G: only the first check waits, the later ones are quick, the container turns healthy;
+# H2: the manager exits in order and the container gets its SIGTERM and exits cleanly; H4: the
+# early stop runs, the container is stopped and removed and the manager exits in order before the
+# limit; I: neither the waiting timer check nor the waiting manual check fails; J: J1 fails within
+# 8 s and leaves no valkey-cli, J2 passes; K: K1 fails after the hanging probe's own limit and
+# leaves no probe); A, B, E, F1, H0, H1, H3, J0, K0 and L are recorded as found.
 # shellcheck disable=SC2024 # the logs belong to the runner user; sudo only runs the command
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -145,7 +154,7 @@ units_hc() {
   local hc=${UNIT_HC/; else timeout 60 sh -c /; else timeout $1 sh -c }
   hc=${hc//timeout 5 \/bin\/sh \/usr\/local\/bin\/start-valkey.sh health/timeout 5 test -e /tmp/ready}
   [[ $hc == "if test -e /tmp/.woow-health-passed || test -e /tmp/.woow-health-waited; then timeout 5 test -e /tmp/ready || false; else "* \
-    && $hc == *"; else timeout $1 sh -c 'until timeout 5 test -e /tmp/ready; do sleep 1; done' "* && $hc != *start-valkey* ]] \
+    && $hc == *"; else timeout $1 sh -c 'trap \"exit 1\" TERM; until timeout 5 test -e /tmp/ready; do sleep 1; done' "* && $hc != *start-valkey* ]] \
     || { echo "cannot adapt the Valkey unit's HealthCmd: $UNIT_HC" >&2; return 1; }
   printf '%s' "$hc"
 }
@@ -198,6 +207,141 @@ experiment I 16 --health-cmd "$HC_C" --health-interval 60s --health-timeout 40s 
 if [[ -n $I_MANUAL_PID ]]; then wait "$I_MANUAL_PID"; fi
 journal_of I
 as_user podman rm -f -t 0 hc-I >/dev/null
+
+# J: the Valkey unit itself (the locked image with its own entrypoint, the unit's Exec=, the real
+# config/start-valkey.sh mounted as the unit mounts it, the password as a mounted secret, the
+# unit's HealthCmd) while Valkey takes connections but does not answer (valkey-server stopped with
+# SIGSTOP). J1: a check after the first pass (podman healthcheck run: a single probe); J0: the
+# probe of the first form (valkey-cli piped into grep, bounded only by the check's timeout 5 around
+# the script; its output goes to /dev/null, because podman exec waits for every process that holds
+# its output, and a valkey-cli left behind waits for the stopped server), recorded; J2: a check once
+# valkey-server runs again. Afterwards the valkey-cli processes still in the container (pid,
+# parent, state). J.facts: which timeout the image has and what runs as PID 1.
+J_HC=$(sed -n 's/^HealthCmd=//p' "$HERE/../../quadlet/queue/n8n-valkey.container")
+# shellcheck disable=SC2016 # the container's shell expands these
+J_LIST='for d in /proc/[0-9]*; do
+  c=$(tr "\000" " " <"$d/cmdline" 2>/dev/null)
+  case $c in valkey-cli*) ;; *) continue ;; esac
+  echo "pid=${d#/proc/} ppid=$(sed -n "s/^PPid:[[:space:]]*//p" "$d/status") state=$(sed -n "s/^State:[[:space:]]*//p" "$d/status") cmd=$c"
+done'
+jpw=$(openssl rand -hex 24)
+echo "::add-mask::$jpw"
+printf '%s' "$jpw" | as_user podman secret create hc-j-valkey-password - >/dev/null
+as_user tee hc-j-start-valkey.sh <"$HERE/../../config/start-valkey.sh" >/dev/null
+jhome=$(getent passwd "$CS_USER" | cut -d: -f6)
+if as_user podman run -d --name hc-J --secret hc-j-valkey-password,type=mount,target=n8n-valkey-password \
+  -v "$jhome/hc-j-start-valkey.sh:/usr/local/bin/start-valkey.sh:ro" \
+  --health-cmd "$J_HC" --health-interval 600s --health-timeout 70s --health-retries 5 --health-start-period 60s \
+  "$ID" /bin/sh /usr/local/bin/start-valkey.sh start >"$OUT/J.cid" 2>"$OUT/J-run.err"; then
+  for _ in $(seq 1 60); do
+    [[ $(as_user podman inspect --format '{{.State.Health.Status}}' hc-J 2>/dev/null) == healthy ]] && break
+    sleep 1
+  done
+  # shellcheck disable=SC2016 # the container's shell expands these
+  {
+    echo "health before: $(as_user podman inspect --format '{{.State.Health.Status}}' hc-J 2>&1)"
+    echo "image entrypoint: $(as_user podman image inspect --format '{{json .Config.Entrypoint}}' "$ID" 2>&1)"
+    as_user podman exec hc-J /bin/sh -c 'p=$(command -v timeout); echo "timeout: $p -> $(readlink -f "$p")"; echo "timeout without arguments: $(timeout 2>&1 | head -n 1)"; echo "PID 1: $(cat /proc/1/comm)"'
+  } >"$OUT/J.facts" 2>&1
+  # shellcheck disable=SC2016 # the container's shell expands these
+  vpid=$(as_user podman exec hc-J /bin/sh -c 'for d in /proc/[0-9]*; do [ "$(cat "$d/comm" 2>/dev/null)" = valkey-server ] && echo "${d#/proc/}"; done' | head -n 1)
+  echo "valkey-server pid in the container: ${vpid:-none}" >>"$OUT/J.facts"
+  j_signal() { # j_signal STOP|CONT: valkey-server (PID 1 only from outside the container)
+    if [[ $vpid == 1 ]]; then as_user podman kill -s "$1" hc-J >/dev/null; else as_user podman exec hc-J kill "-$1" "$vpid"; fi
+  }
+  j_signal STOP
+  manual_check hc-J "$OUT/J1-run.txt"
+  sleep 2
+  as_user podman exec hc-J /bin/sh -c "$J_LIST" >"$OUT/J1-left.txt" 2>&1
+  as_user podman exec -i hc-J /bin/sh -c 'cat >/tmp/j0-health.sh' <<'J0'
+password=$(cat /run/secrets/n8n-valkey-password)
+REDISCLI_AUTH=$password valkey-cli -h 127.0.0.1 ping | grep -qx PONG
+J0
+  jt=$(now_ms)
+  as_user podman exec hc-J /bin/sh -c 'timeout 5 /bin/sh /tmp/j0-health.sh </dev/null >/dev/null 2>&1' >"$OUT/J0-run.txt" 2>&1
+  jrc=$?
+  echo "rc=$jrc ms=$(($(now_ms) - jt))" >>"$OUT/J0-run.txt"
+  sleep 2
+  as_user podman exec hc-J /bin/sh -c "$J_LIST" >"$OUT/J0-left.txt" 2>&1
+  j_signal CONT
+  sleep 1
+  manual_check hc-J "$OUT/J2-run.txt"
+  sleep 1
+  as_user podman exec hc-J /bin/sh -c "$J_LIST" >"$OUT/J2-left.txt" 2>&1
+fi
+as_user podman rm -f -t 0 -v hc-J >/dev/null 2>&1
+as_user podman secret rm hc-j-valkey-password >/dev/null 2>&1
+as_user rm -f hc-j-start-valkey.sh
+# the password never reaches the results (it is not printed; this is the safety net)
+grep -rlF -- "$jpw" "$OUT" | xargs -r sed -i "s/$jpw/[masked]/g"
+
+# K: the units' first wait when it ends while its probe hangs: the Valkey unit's HealthCmd with a
+# 3 s wait and "sleep 37" as the probe (under the unit's own "timeout 5"), run in a container with
+# /bin/sh -c as podman runs a check, its output to /dev/null (podman exec would wait for a process
+# left behind that holds its output). K1: this repository's form (the wait loop starts with
+# trap "exit 1" TERM); K0: the same without that trap (the form up to commit 872b738), recorded.
+# Afterwards the probes still in the container (pid, parent, state): PID 1 here is "sleep 600",
+# which reaps nothing, so a probe left behind stays visible.
+HC_K1=$(units_hc 3) || exit 1
+HC_K1=${HC_K1//test -e \/tmp\/ready/sleep 37}
+HC_K0=${HC_K1/trap \"exit 1\" TERM; /}
+[[ $HC_K0 != "$HC_K1" ]] || { echo 'cannot make the K0 form' >&2; exit 1; }
+printf '%s\n' "$HC_K1" >"$OUT/K1.health-cmd"
+printf '%s\n' "$HC_K0" >"$OUT/K0.health-cmd"
+# shellcheck disable=SC2016 # the container's shell expands these
+K_LIST='for d in /proc/[0-9]*; do
+  c=$(tr "\000" " " <"$d/cmdline" 2>/dev/null)
+  case $c in "sleep 37"*) ;; *) continue ;; esac
+  echo "pid=${d#/proc/} ppid=$(sed -n "s/^PPid:[[:space:]]*//p" "$d/status") state=$(sed -n "s/^State:[[:space:]]*//p" "$d/status") cmd=$c"
+done'
+as_user podman run -d --name hc-K --entrypoint /bin/sh "$ID" -c 'exec sleep 600' >"$OUT/K.cid"
+for k in K1 K0; do
+  if [[ $k == K1 ]]; then hc=$HC_K1; else hc=$HC_K0; fi
+  as_user podman exec hc-K rm -f /tmp/.woow-health-passed /tmp/.woow-health-waited
+  kt=$(now_ms)
+  as_user podman exec hc-K /bin/sh -c "{ $hc; } </dev/null >/dev/null 2>&1" >"$OUT/$k-run.txt" 2>&1
+  krc=$?
+  echo "rc=$krc ms=$(($(now_ms) - kt))" >>"$OUT/$k-run.txt"
+  sleep 0.5
+  as_user podman exec hc-K /bin/sh -c "$K_LIST" >"$OUT/$k-left.txt" 2>&1
+  for m in passed waited; do
+    if as_user podman exec hc-K test -e "/tmp/.woow-health-$m"; then echo "$m yes"; else echo "$m no"; fi
+  done >"$OUT/$k.markers" 2>&1
+  sleep 6 # a probe left behind ends at its own 5 s limit before the next run
+done
+as_user podman rm -f -t 0 hc-K >/dev/null 2>&1
+
+# L: why a probe left behind matters in PostgreSQL. The locked PostgreSQL image (PostgreSQL is
+# PID 1 there); once it answers over TCP, a process that PostgreSQL adopts, as K0's probe is
+# adopted by PID 1, and that exits 2 as pg_isready does when the server does not answer.
+# Recorded: what the server logs after it.
+PG_REF=docker.io/library/postgres@sha256:ac838714b7d794185a866e5a6b479b954e7d8a070568aa0acac6fe07c3070bf5
+PG_ID=4278d7b1e3deb3193ddc803158f6532963f059fc25a2eefaee4b5a9e71741873
+got=''
+for attempt in 1 2 3 4; do
+  got=$(as_user podman pull -q "$PG_REF" | tail -n1) && [[ -n $got ]] && break
+  sleep $((15 * attempt))
+done
+if [[ ${got#sha256:} == "$PG_ID" ]] && as_user podman run -d --name hc-L -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_USER=n8n -e POSTGRES_DB=n8n \
+  "$PG_ID" >"$OUT/L.cid" 2>"$OUT/L-run.err"; then
+  for _ in $(seq 1 90); do
+    as_user podman exec hc-L pg_isready -q -h 127.0.0.1 -U n8n -d n8n && break
+    sleep 1
+  done
+  sleep 2
+  {
+    echo "PID 1: $(as_user podman exec hc-L cat /proc/1/comm 2>&1)"
+    echo "pg_isready before: $(as_user podman exec hc-L pg_isready -h 127.0.0.1 -U n8n -d n8n 2>&1)"
+  } >"$OUT/L.facts"
+  as_user podman logs hc-L >"$OUT/L-before.log" 2>&1
+  as_user podman exec hc-L /bin/sh -c '(sleep 1; exit 2) >/dev/null 2>&1 & exit 0'
+  sleep 6
+  as_user podman logs hc-L >"$OUT/L.log" 2>&1
+  echo "pg_isready after: $(as_user podman exec hc-L pg_isready -h 127.0.0.1 -U n8n -d n8n 2>&1)" >>"$OUT/L.facts"
+else
+  echo "the PostgreSQL test image is not the locked $PG_ID (got '$got') or did not start" >"$OUT/L.facts"
+fi
+as_user podman rm -f -t 0 -v hc-L >/dev/null 2>&1
 
 # F: Quadlet units of the test user. The container answers SIGTERM only after 8 s (the task
 # runners need about 4.5 s after their broker went away); checks every 2 s.
@@ -426,8 +570,63 @@ h2_ok = (bool(h2.get('manager_exited_in_order')) and bool(h2.get('container_got_
 h4 = summary['H'].get('H4', {})
 h4_ok = (bool(h4.get('manager_exited_in_order')) and bool(h4.get('container_got_term'))
          and h4.get('container_left_for_the_next_start') == '' and bool(h4.get('early_stop_logged')))
-summary['checks_ok'] = {'C': c_ok, 'D': d_ok, 'F2': f_ok, 'G': g_ok, 'H2': h2_ok, 'H4': h4_ok, 'I': i_ok}
-summary['units_pattern_ok'] = c_ok and d_ok and f_ok and g_ok and h2_ok and h4_ok and i_ok
+
+# J, K: a run's exit status and duration, and the processes left in the container afterwards
+def run_of(name):
+    t = (out / name).read_text() if (out / name).exists() else ''
+    m = re.search(r'rc=(\d+) ms=(\d+)\s*$', t)
+    return (int(m.group(1)), int(m.group(2))) if m else (None, None)
+
+
+def procs(name):  # "pid=<n> ppid=<n> state=<X> (<word>) cmd=<command line>"
+    rows = []
+    for line in ((out / name).read_text() if (out / name).exists() else '').splitlines():
+        m = re.match(r'pid=(\d+) ppid=(\d+) state=(\S)', line)
+        if m:
+            rows.append({'ppid': int(m.group(2)), 'state': m.group(3), 'line': ' '.join(line.split())[:160]})
+    return rows
+
+
+def text_of(name, n=12):
+    return ((out / name).read_text(errors='replace') if (out / name).exists() else '').strip().splitlines()[:n]
+
+
+j = {'facts': text_of('J.facts')}
+for n in ('J1', 'J0', 'J2'):
+    rc, ms = run_of(f'{n}-run.txt')
+    left = procs(f'{n}-left.txt')
+    j[n] = {'rc': rc, 'ms': ms, 'valkey_cli_left': [x['line'] for x in left if x['state'] != 'Z'],
+            'zombies': sum(1 for x in left if x['state'] == 'Z')}
+j['J0_leaves_a_valkey_cli'] = bool(j['J0']['valkey_cli_left'])
+summary['J'] = j
+j_ok = (j['J1']['rc'] not in (None, 0) and j['J1']['ms'] is not None and j['J1']['ms'] <= 8000
+        and not j['J1']['valkey_cli_left'] and j['J2']['rc'] == 0)
+
+k = {}
+for n in ('K1', 'K0'):
+    rc, ms = run_of(f'{n}-run.txt')
+    left = procs(f'{n}-left.txt')
+    k[n] = {'rc': rc, 'ms': ms, 'probes_left': [x['line'] for x in left if x['state'] != 'Z'],
+            'adopted_by_pid_1': any(x['ppid'] == 1 for x in left),
+            'markers': dict(l.split()[:2] for l in text_of(f'{n}.markers') if len(l.split()) >= 2)}
+k['K0_leaves_a_probe'] = bool(k['K0']['probes_left'])
+summary['K'] = k
+k_ok = (k['K1']['rc'] == 1 and k['K1']['ms'] is not None and 2500 <= k['K1']['ms'] <= 7500
+        and not k['K1']['probes_left'])
+
+before = (out / 'L-before.log').read_text(errors='replace').splitlines() if (out / 'L-before.log').exists() else []
+after = (out / 'L.log').read_text(errors='replace').splitlines() if (out / 'L.log').exists() else []
+new = after[len(before):] if after[:len(before)] == before else after
+pick = re.compile(r'exited with exit code|terminating any other active server processes|all server processes terminated|'
+                  r'reinitializ|automatic recovery|ready to accept connections')
+summary['L'] = {
+    'facts': text_of('L.facts'),
+    'server_log_after_the_orphan': [' '.join(l.split())[:200] for l in new if pick.search(l)][:10],
+    'server_restarted_every_backend': any('terminating any other active server processes' in l for l in new),
+}
+
+summary['checks_ok'] = {'C': c_ok, 'D': d_ok, 'F2': f_ok, 'G': g_ok, 'H2': h2_ok, 'H4': h4_ok, 'I': i_ok, 'J': j_ok, 'K': k_ok}
+summary['units_pattern_ok'] = all(summary['checks_ok'].values())
 (out / 'summary.json').write_text(json.dumps(summary, indent=1) + '\n')
 print(json.dumps(summary, indent=1))
 sys.exit(0 if summary['units_pattern_ok'] else 1)

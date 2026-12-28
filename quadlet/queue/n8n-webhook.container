@@ -45,9 +45,10 @@ Label=io.woowtech.app=n8n
 LogDriver=journald
 # The first check of a container waits up to 180 s for the process to answer; every request has
 # its own 5 s limit; after the first pass, or when the first 180 s ended without one, a check is a
-# single request (see the health check comment in n8n.container). HealthStartPeriod equals the
-# wait here, so unlike in the main process a check that fails after the first 180 s counts toward
-# unhealthy at once.
+# single request (the markers: see the health check comment in n8n.container). HealthStartPeriod
+# equals the wait here, so unlike in the main process a check that fails after the first 180 s
+# counts toward unhealthy at once: only the main process's longer start period keeps such failures
+# out of the count.
 HealthCmd=node -e "process.exitCode=1;const f=require('fs'),p='/tmp/.woow-health-passed',w='/tmp/.woow-health-waited',m=f.existsSync(p)||f.existsSync(w),end=Date.now()+(m?0:180000),ok=()=>fetch('http://127.0.0.1:5678/healthz',{signal:AbortSignal.timeout(5000)}).then(r=>r.ok,()=>false);(async()=>{for(;;){if(await ok()){try{f.writeFileSync(p,'')}catch(e){}process.exit(0)}if(m)process.exit(1);if(Date.now()>=end){try{f.writeFileSync(w,'')}catch(e){}process.exit(1)}await new Promise(r=>setTimeout(r,1000))}})()"
 HealthInterval=30s
 HealthTimeout=190s
